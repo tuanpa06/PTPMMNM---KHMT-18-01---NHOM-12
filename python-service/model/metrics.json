@@ -1,0 +1,40 @@
+{
+  "total_merged_orders": 98666,
+  "labeled_delivered_orders": 96470,
+  "unlabeled_business_test_orders": 2196,
+  "train_size": 77176,
+  "test_size": 19294,
+  "time_split_cutoff": "2018-05-26 18:18:03",
+  "test_late_rate": 0.0349,
+  "roc_auc": 0.6354,
+  "top20_model_late_count": 5,
+  "top20_baseline_shortest_deadline_late_count": 6,
+  "thresholds": {
+    "high": 0.0611,
+    "medium": 0.0483
+  },
+  "example_correct_case": {
+    "order_id": "90674f59a21207f91a7387785c66f340",
+    "purchased_at": "2018-08-14 22:31:52",
+    "promised_date": "2018-08-24",
+    "delivered_at": "2018-08-25 19:34:48",
+    "item_count": 1,
+    "total_price": 1999.98,
+    "total_freight": 225.71,
+    "promised_days": 10,
+    "risk_score": 0.1877,
+    "actual_is_late": 1
+  },
+  "example_incorrect_case": {
+    "order_id": "372f8e1a08cbd807194b89b3c31a448a",
+    "purchased_at": "2018-08-25 15:12:30",
+    "promised_date": "2018-08-30",
+    "delivered_at": "2018-08-28 15:45:57",
+    "item_count": 1,
+    "total_price": 2300.0,
+    "total_freight": 28.4,
+    "promised_days": 5,
+    "risk_score": 0.2183,
+    "actual_is_late": 0
+  }
+}
