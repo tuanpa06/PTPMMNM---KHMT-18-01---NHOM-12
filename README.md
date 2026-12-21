@@ -34,25 +34,40 @@ Bài tập lớn môn **Phát triển Phần mềm Mã nguồn mở (FIT4111)** 
 - **Phân tích 1 ca dự báo đúng:** Đơn `90674f59a21207f91a7387785c66f340` (đặt `2018-08-14`, hạn `2018-08-24`, giá `1.999,98`, phí vận chuyển cao `225,71`, hẹn 10 ngày) được mô hình chấm điểm nguy cơ cao `18,77%` và thực tế giao ngày `2018-08-25` (trễ 1 ngày).
 - **Phân tích 1 ca dự báo chưa đạt:** Đơn `372f8e1a08cbd807194b89b3c31a448a` (đặt `2018-08-25`, hạn `2018-08-30`, giá trị lớn `2.300,00`, hẹn ngắn 5 ngày nhưng phí vận chuyển thấp `28,40`) bị mô hình chấm `21,83%` nhưng thực tế giao sớm vào `2018-08-28`. Nguyên nhân do chỉ sử dụng 5 đặc trưng lúc đặt hàng, chưa có dữ liệu khoảng cách địa lý hay năng lực đơn vị vận chuyển.
 
-## 4. Cài đặt và chạy nhanh trên Linux sạch
-1. Cài các gói hệ thống trên Ubuntu:
+## 4. Yêu cầu môi trường và cài đặt từ đầu
+
+### Bước 0: Chuẩn bị môi trường Linux (bỏ qua nếu đã dùng Ubuntu/Linux)
+- **Trên Windows 10/11:** Mở PowerShell (Run as Administrator), chạy lệnh sau rồi khởi động lại máy để tạo môi trường Ubuntu (WSL2):
+```powershell
+wsl --install -d Ubuntu
+```
+- **Yêu cầu tối thiểu:** Ubuntu 22.04 trở lên (tương thích tốt với PHP 8.1+, MySQL 8.0+, Python 3.10+).
+
+### Bước 1: Cài các gói hệ thống (bao gồm Git, PHP, MySQL, Python)
+Mở Terminal trên Ubuntu và chạy:
 ```bash
 sudo apt update
-sudo apt install -y php-cli php-mysql php-curl mysql-server python3 python3-venv curl gzip
+sudo apt install -y git php-cli php-mysql php-curl mysql-server python3 python3-venv curl gzip
 ```
 
-2. Chạy script dựng CSDL rỗng, nạp tài khoản mẫu, tải dữ liệu Olist và huấn luyện mô hình:
+### Bước 2: Tải mã nguồn từ GitHub
+```bash
+git clone [https://github.com/tuanpa06/PTPMMNM---KHMT-18-01---NHOM-12.git](https://github.com/tuanpa06/PTPMMNM---KHMT-18-01---NHOM-12.git)
+cd PTPMMNM---KHMT-18-01---NHOM-12
+```
+
+### Bước 3: Dựng CSDL, tài khoản mẫu, tải dữ liệu Olist và huấn luyện mô hình
 ```bash
 chmod +x scripts/*.sh tests/integration_test.py
 ./scripts/setup.sh
 ```
 
-3. Khởi động đồng thời toàn bộ hệ thống (Web PHP cổng `8080`, Python ML cổng `8000`, Trang độc lập cổng `9000`):
+### Bước 4: Khởi động hệ thống và chạy kiểm thử tự động
+- Khởi động đồng thời Web PHP (cổng `8080`), dịch vụ Python ML (cổng `8000`) và Trang độc lập (cổng `9000`):
 ```bash
 ./scripts/start.sh
 ```
-
-4. Chạy kiểm thử tự động tích hợp PHP – Python (kiểm tra cả ca bảo vệ 18/11 đúng hạn và 19/11 giao trễ):
+- Mở một Terminal khác trong cùng thư mục để chạy kiểm thử tích hợp PHP – Python (đạt 7/7 PASS):
 ```bash
 ./scripts/test.sh
 ```
