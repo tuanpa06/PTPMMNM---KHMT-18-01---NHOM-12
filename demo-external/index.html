@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bảng điều khiển tích hợp (API Chỉ đọc) - DelayGuard Ops</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 1.5rem;
+    }
+    .wrap { max-width: 1100px; margin: 0 auto; }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      align-items: end;
+    }
+    .field { flex: 1; min-width: 180px; }
+    label { display: block; font-size: 0.8rem; font-weight: 600; color: #475569; margin-bottom: 0.3rem; }
+    input, select {
+      width: 100%;
+      height: 38px;
+      padding: 0 0.75rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 0.875rem;
+    }
+    button {
+      height: 38px;
+      padding: 0 1rem;
+      border: none;
+      border-radius: 6px;
+      background: #4f46e5;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #4338ca; }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.85rem;
+      margin-bottom: 1rem;
+    }
+    .stat-box {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 1rem;
+    }
+    .stat-label { font-size: 0.8rem; color: #64748b; }
+    .stat-val { font-size: 1.5rem; font-weight: 700; margin-top: 0.2rem; }
+    .table-wrap { overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; min-width: 720px; }
+    th, td { padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left; font-size: 0.875rem; }
+    th { background: #f8fafc; color: #64748b; font-size: 0.75rem; text-transform: uppercase; }
+    .badge {
+      display: inline-block;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .b-high { background: #fef2f2; color: #b91c1c; }
+    .b-medium { background: #fffbeb; color: #b45309; }
+    .b-low { background: #f0fdf4; color: #15803d; }
+    .b-overdue { background: #991b1b; color: #fff; }
+    .b-neutral { background: #f1f5f9; color: #475569; }
+    .msg { padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1rem; font-size: 0.875rem; }
+    .msg-err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 style="margin:0 0 0.25rem;font-size:1.4rem;">Trang quản trị độc lập (Gọi API Chỉ đọc)</h1>
+    <p style="margin:0 0 1.25rem;color:#64748b;font-size:0.9rem;">
+      Minh họa hệ thống bên ngoài đọc trực tiếp danh sách đơn cần theo dõi qua HTTP/JSON.
+    </p>
+
+    <div class="card">
+      <div class="toolbar">
+        <div class="field" style="flex:2;">
+          <label for="apiUrl">Đường dẫn API Watchlist</label>
+          <input id="apiUrl" type="text" value="http://127.0.0.1:8080/api/watchlist.php">
+        </div>
+        <div class="field">
+          <label for="riskFilter">Mức nguy cơ</label>
+          <select id="riskFilter">
+            <option value="">Tất cả</option>
+            <option value="high">Nguy cơ cao</option>
+            <option value="medium">Nguy cơ trung bình</option>
+            <option value="low">Nguy cơ thấp</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="overdueFilter">Quá hạn thực tế</label>
+          <select id="overdueFilter">
+            <option value="">Tất cả</option>
+            <option value="1">Chỉ đơn quá hạn</option>
+          </select>
+        </div>
+        <button type="button" id="loadBtn">Tải dữ liệu</button>
+      </div>
+    </div>
+
+    <div id="errorBox" class="msg msg-err" style="display:none;"></div>
+
+    <div class="stats">
+      <div class="stat-box">
+        <div class="stat-label">Đang cần theo dõi</div>
+        <div class="stat-val" id="statTotal">-</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">Nguy cơ cao (ML)</div>
+        <div class="stat-val" style="color:#dc2626;" id="statHigh">-</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">Đã quá hạn thực tế</div>
+        <div class="stat-val" style="color:#991b1b;" id="statOverdue">-</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
+        <strong>Danh sách đơn trả về từ API</strong>
+        <span id="metaTime" style="font-size:0.8rem;color:#64748b;"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Mã đơn</th>
+              <th>Hạn giao</th>
+              <th>Nguy cơ ML</th>
+              <th>Quá hạn thực tế</th>
+              <th>Phụ trách</th>
+            </tr>
+          </thead>
+          <tbody id="tableBody">
+            <tr><td colspan="5" style="text-align:center;color:#64748b;">Đang tải dữ liệu...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function riskText(level) {
+      if (level === 'high') return ['Nguy cơ cao', 'b-high'];
+      if (level === 'medium') return ['Trung bình', 'b-medium'];
+      if (level === 'low') return ['Nguy cơ thấp', 'b-low'];
+      return ['Chưa chấm', 'b-neutral'];
+    }
+
+    async function loadWatchlist() {
+      const baseUrl = document.getElementById('apiUrl').value.trim();
+      const risk = document.getElementById('riskFilter').value;
+      const overdue = document.getElementById('overdueFilter').value;
+      const errBox = document.getElementById('errorBox');
+      const tbody = document.getElementById('tableBody');
+
+      errBox.style.display = 'none';
+      const params = new URLSearchParams();
+      if (risk) params.set('risk_level', risk);
+      if (overdue) params.set('overdue_only', overdue);
+      const url = params.toString() ? `${baseUrl}?${params.toString()}` : baseUrl;
+
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+
+        document.getElementById('statTotal').textContent = data.summary?.total_shipping ?? 0;
+        document.getElementById('statHigh').textContent = data.summary?.high_risk_count ?? 0;
+        document.getElementById('statOverdue').textContent = data.summary?.overdue_count ?? 0;
+        document.getElementById('metaTime').textContent = 'Cập nhật: ' + (data.generated_at || '');
+
+        if (!data.items || data.items.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#64748b;">Không có đơn hàng nào phù hợp.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = data.items.map(item => {
+          const [rLabel, rClass] = riskText(item.risk_level);
+          const pct = item.risk_score !== null ? ` (${(item.risk_score * 100).toFixed(1)}%)` : '';
+          const overdueBadge = item.is_overdue
+            ? `<span class="badge b-overdue">${escapeHtml(item.overdue_label)}</span>`
+            : `<span class="badge b-neutral">${escapeHtml(item.overdue_label)}</span>`;
+
+          return `
+            <tr>
+              <td><strong>${escapeHtml(item.order_code)}</strong></td>
+              <td>${escapeHtml(item.promised_date)}</td>
+              <td>
+                <span class="badge ${rClass}">${rLabel}${pct}</span>
+                <div style="font-size:0.78rem;color:#64748b;margin-top:0.2rem;">${escapeHtml(item.risk_reasons || '')}</div>
+              </td>
+              <td>${overdueBadge}</td>
+              <td>${escapeHtml(item.assignee_name || 'Chưa phân công')}</td>
+            </tr>
+          `;
+        }).join('');
+      } catch (err) {
+        errBox.textContent = 'Không gọi được API: ' + err.message;
+        errBox.style.display = 'block';
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#991b1b;">Tải dữ liệu thất bại.</td></tr>';
+      }
+    }
+
+    document.getElementById('loadBtn').addEventListener('click', loadWatchlist);
+    loadWatchlist();
+  </script>
+</body>
+</html>

@@ -7,6 +7,7 @@ from flask import Flask, jsonify, request
 MODEL_PATH = Path(__file__).resolve().parent / "model" / "delay_model.joblib"
 
 app = Flask(__name__)
+app.json.ensure_ascii = False
 artifact = None
 
 
@@ -32,15 +33,15 @@ def classify_level(score: float, stats: dict) -> str:
 def explain_reasons(payload: dict, stats: dict) -> list[str]:
     reasons = []
     if float(payload["total_freight"]) >= stats["freight_p75"]:
-        reasons.append("Phi van chuyen cao")
+        reasons.append("Phí vận chuyển cao")
     if int(payload["promised_days"]) <= stats["promised_days_p25"]:
-        reasons.append("Thoi gian hen giao ngan")
+        reasons.append("Thời gian hẹn giao ngắn")
     if int(payload["item_count"]) >= 3:
-        reasons.append("Don nhieu mat hang")
+        reasons.append("Đơn nhiều mặt hàng")
     if float(payload["total_price"]) >= stats["price_p75"]:
-        reasons.append("Gia tri don hang lon")
+        reasons.append("Giá trị đơn hàng lớn")
     if not reasons:
-        reasons.append("Dac trung don o muc thong thuong")
+        reasons.append("Đặc trưng đơn ở mức thông thường")
     return reasons[:2]
 
 
