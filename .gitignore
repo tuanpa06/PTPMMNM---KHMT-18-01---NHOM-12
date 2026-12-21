@@ -1,0 +1,13 @@
+# Python
+python-service/.venv/
+python-service/__pycache__/
+*.pyc
+
+# Raw Olist dataset (keep sample CSV only)
+data/raw/
+
+# Local PHP config containing DB password
+config/config.php
+
+# OS / Editor
+.DS_Store
