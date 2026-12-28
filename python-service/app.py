@@ -1,14 +1,18 @@
+import json
 from pathlib import Path
 import joblib
 import pandas as pd
 from flask import Flask, jsonify, request
 
 
-MODEL_PATH = Path(__file__).resolve().parent / "model" / "delay_model.joblib"
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "model" / "delay_model.joblib"
+METRICS_PATH = BASE_DIR / "model" / "metrics.json"
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
 artifact = None
+metrics_cache = None
 
 
 def load_artifact():
@@ -22,26 +26,46 @@ def load_artifact():
     return artifact
 
 
-def classify_level(score: float, stats: dict) -> str:
-    if score >= stats["risk_high_threshold"]:
+def load_metrics() -> dict:
+    global metrics_cache
+    if metrics_cache is None:
+        if METRICS_PATH.exists():
+            metrics_cache = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
+        else:
+            metrics_cache = {"test_late_rate": 0.0349}
+    return metrics_cache
+
+
+def classify_level(score: float, high_th: float, med_th: float) -> str:
+    if score >= high_th:
         return "high"
-    if score >= stats["risk_medium_threshold"]:
+    if score >= med_th:
         return "medium"
     return "low"
 
 
-def explain_reasons(payload: dict, stats: dict) -> list[str]:
+def explain_reasons(ml_price: float, ml_freight: float, promised: int, items: int, stats: dict, is_vnd: bool) -> list[str]:
     reasons = []
-    if float(payload["total_freight"]) >= stats["freight_p75"]:
-        reasons.append("Phí vận chuyển cao")
-    if int(payload["promised_days"]) <= stats["promised_days_p25"]:
-        reasons.append("Thời gian hẹn giao ngắn")
-    if int(payload["item_count"]) >= 3:
-        reasons.append("Đơn nhiều mặt hàng")
-    if float(payload["total_price"]) >= stats["price_p75"]:
-        reasons.append("Giá trị đơn hàng lớn")
+    freight_p75 = float(stats["freight_p75"])
+    promised_p25 = int(round(float(stats["promised_days_p25"])))
+    price_p75 = float(stats["price_p75"])
+
+    if ml_freight >= freight_p75:
+        if is_vnd:
+            reasons.append(f"Cước vận chuyển cao ({int(round(ml_freight * 5000)):,} ₫)".replace(",", "."))
+        else:
+            reasons.append(f"Phí ship cao ({ml_freight:.1f} ≥ mốc {freight_p75:.1f})")
+    if promised <= promised_p25:
+        reasons.append(f"Hẹn giao ngắn ({promised} ngày ≤ mốc {promised_p25} ngày)")
+    if items >= 3:
+        reasons.append(f"Đơn nhiều kiện ({items} mặt hàng)")
+    if ml_price >= price_p75:
+        if is_vnd:
+            reasons.append(f"Giá trị hàng lớn ({int(round(ml_price * 5000)):,} ₫)".replace(",", "."))
+        else:
+            reasons.append(f"Giá trị lớn ({ml_price:.0f} ≥ mốc {price_p75:.0f})")
     if not reasons:
-        reasons.append("Đặc trưng đơn ở mức thông thường")
+        reasons.append("Các chỉ số đơn nằm trong ngưỡng an toàn thông thường")
     return reasons[:2]
 
 
@@ -51,6 +75,24 @@ def health():
         loaded = load_artifact()
         return jsonify(
             {"status": "ok", "model_version": loaded["model_version"]}
+        ), 200
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 503
+
+
+@app.route("/model-info", methods=["GET"])
+def model_info():
+    try:
+        loaded = load_artifact()
+        metrics = load_metrics()
+        return jsonify(
+            {
+                "status": "ok",
+                "model_version": loaded["model_version"],
+                "feature_columns": loaded["feature_columns"],
+                "feature_stats": loaded["feature_stats"],
+                "metrics": metrics,
+            }
         ), 200
     except Exception as exc:
         return jsonify({"status": "error", "message": str(exc)}), 503
@@ -89,7 +131,19 @@ def predict():
     except (ValueError, TypeError) as exc:
         return jsonify({"error": str(exc)}), 400
 
+    # Tự nhận diện đơn nhập theo thang VNĐ và quy đổi về thang Olist để không lệch phân phối ML
+    is_vnd = (total_freight >= 5000.0) or (total_price >= 10000.0)
+    ml_price = total_price / 5000.0 if is_vnd else total_price
+    ml_freight = total_freight / 5000.0 if is_vnd else total_freight
+
     loaded = load_artifact()
+    stats = loaded["feature_stats"]
+    metrics = load_metrics()
+
+    high_th = float(data.get("high_threshold") or stats["risk_high_threshold"])
+    med_th = float(data.get("medium_threshold") or stats["risk_medium_threshold"])
+    baseline_rate = float(metrics.get("test_late_rate", 0.0349))
+
     day_of_week = float(purchased_dt.day_of_week)
     features = pd.DataFrame(
         [
@@ -99,27 +153,30 @@ def predict():
                 "purchase_month": float(purchased_dt.month),
                 "is_weekend": float(day_of_week >= 5),
                 "item_count": float(item_count),
-                "total_price": total_price,
-                "total_freight": total_freight,
+                "total_price": ml_price,
+                "total_freight": ml_freight,
                 "promised_days": float(promised_days),
-                "freight_ratio": total_freight / (total_price + 1.0),
-                "freight_per_day": total_freight / (promised_days + 1.0),
-                "price_per_item": total_price / max(item_count, 1),
-                "freight_per_item": total_freight / max(item_count, 1),
+                "freight_ratio": ml_freight / (ml_price + 1.0),
+                "freight_per_day": ml_freight / (promised_days + 1.0),
+                "price_per_item": ml_price / max(item_count, 1),
+                "freight_per_item": ml_freight / max(item_count, 1),
                 "is_short_deadline": float(promised_days <= 7),
             }
         ]
     )[loaded["feature_columns"]]
 
     score = float(loaded["model"].predict_proba(features)[0, 1])
-    stats = loaded["feature_stats"]
+    rel_risk = round(score / baseline_rate, 2) if baseline_rate > 0 else 1.0
 
     return jsonify(
         {
             "order_code": str(data["order_code"]),
             "risk_score": round(score, 4),
-            "risk_level": classify_level(score, stats),
-            "reasons": explain_reasons(data, stats),
+            "risk_level": classify_level(score, high_th, med_th),
+            "reasons": explain_reasons(ml_price, ml_freight, promised_days, item_count, stats, is_vnd),
+            "relative_risk": rel_risk,
+            "baseline_rate": baseline_rate,
+            "thresholds_used": {"high": round(high_th, 4), "medium": round(med_th, 4)},
             "model_version": loaded["model_version"],
         }
     ), 200
