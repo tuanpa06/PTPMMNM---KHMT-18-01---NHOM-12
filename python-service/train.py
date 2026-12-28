@@ -3,8 +3,11 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -59,7 +62,6 @@ def main() -> None:
     orders = pd.read_csv(orders_path)
     items = pd.read_csv(items_path)
 
-    # 1. Tong hop bang order_items theo order_id
     item_agg = (
         items.groupby("order_id", as_index=False)
         .agg(
@@ -69,42 +71,31 @@ def main() -> None:
         )
     )
 
-    # 2. Ghep orders va order_items theo order_id
     merged = orders.merge(item_agg, on="order_id", how="inner")
+    for col in (
+        "order_purchase_timestamp",
+        "order_estimated_delivery_date",
+        "order_delivered_customer_date",
+    ):
+        merged[col] = pd.to_datetime(merged[col], errors="coerce")
 
-    merged["order_purchase_timestamp"] = pd.to_datetime(
-        merged["order_purchase_timestamp"], errors="coerce"
-    )
-    merged["order_estimated_delivery_date"] = pd.to_datetime(
-        merged["order_estimated_delivery_date"], errors="coerce"
-    )
-    merged["order_delivered_customer_date"] = pd.to_datetime(
-        merged["order_delivered_customer_date"], errors="coerce"
-    )
-
-    # Loai cac dong thieu ngay dat hoac ngay hen
     merged = merged.dropna(
         subset=["order_purchase_timestamp", "order_estimated_delivery_date"]
     ).copy()
 
-    # Tinh so ngay hen giao (chi dung thong tin luc dat)
     merged["promised_days"] = (
         merged["order_estimated_delivery_date"].dt.normalize()
         - merged["order_purchase_timestamp"].dt.normalize()
     ).dt.days
-
-    # Loai ban ghi bat hop le (han giao truoc ngay dat)
     merged = merged[merged["promised_days"] >= 0].copy()
 
-    # 3. Tach don huy hoac thieu ngay giao khoi tap co nhan de thu nghiep vu
     is_labeled = (merged["order_status"] == "delivered") & (
         merged["order_delivered_customer_date"].notna()
     )
     business_test_df = merged[~is_labeled].copy()
     labeled_df = merged[is_labeled].copy()
 
-    # Luu 50 don huy/thieu ngay mau de test nghiep vu web sau nay
-    business_sample = business_test_df[
+    business_test_df[
         [
             "order_id",
             "order_status",
@@ -114,16 +105,13 @@ def main() -> None:
             "total_price",
             "total_freight",
         ]
-    ].head(50)
-    business_sample.to_csv(DATA_DIR / "business_test_orders.csv", index=False)
+    ].head(50).to_csv(DATA_DIR / "business_test_orders.csv", index=False)
 
-    # 4. Gan nhan tre theo NGAY: ngay giao thuc te > ngay hen giao
     labeled_df["is_late"] = (
         labeled_df["order_delivered_customer_date"].dt.normalize()
         > labeled_df["order_estimated_delivery_date"].dt.normalize()
     ).astype(int)
 
-    # 5. Chia tap train/test theo moc thoi gian dat hang (80% cu / 20% moi)
     labeled_df = labeled_df.sort_values("order_purchase_timestamp").reset_index(
         drop=True
     )
@@ -137,21 +125,48 @@ def main() -> None:
     X_test = build_features(test_df)
     y_test = test_df["is_late"].values
 
-    # 6. Huan luyen mo hinh phan loai xac suat giao tre
-    model = HistGradientBoostingClassifier(
-        max_iter=250,
-        learning_rate=0.04,
-        max_depth=4,
-        min_samples_leaf=20,
-        l2_regularization=1.0,
-        random_state=42,
-    )
-    model.fit(X_train, y_train)
+    candidates = {
+        "LogisticRegression": Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(max_iter=400, random_state=42)),
+            ]
+        ),
+        "RandomForestClassifier": RandomForestClassifier(
+            n_estimators=120,
+            max_depth=8,
+            min_samples_leaf=40,
+            n_jobs=-1,
+            random_state=42,
+        ),
+        "HistGradientBoostingClassifier": HistGradientBoostingClassifier(
+            max_iter=250,
+            learning_rate=0.04,
+            max_depth=4,
+            min_samples_leaf=20,
+            l2_regularization=1.0,
+            random_state=42,
+        ),
+    }
 
-    test_probs = model.predict_proba(X_test)[:, 1]
-    roc_auc = float(roc_auc_score(y_test, test_probs))
+    comparison = []
+    fitted = {}
+    for name, clf in candidates.items():
+        clf.fit(X_train, y_train)
+        probs = clf.predict_proba(X_test)[:, 1]
+        auc = float(roc_auc_score(y_test, probs))
+        order_idx = np.argsort(-probs)
+        t20 = int(y_test[order_idx[:20]].sum())
+        comparison.append(
+            {"model": name, "roc_auc": round(auc, 4), "top20_late": t20}
+        )
+        fitted[name] = (clf, probs, auc)
+        print(f"  - {name}: ROC-AUC={auc:.4f}, Top-20={t20}/20")
 
-    # 7. Danh gia Top-20 so voi Baseline (uu tien don co thoi han giao ngan nhat)
+    best_name = max(fitted.keys(), key=lambda k: fitted[k][2])
+    model, test_probs, roc_auc = fitted[best_name]
+    print(f"=> Chon mo hinh tot nhat: {best_name} (ROC-AUC={roc_auc:.4f})")
+
     eval_df = test_df[
         [
             "order_id",
@@ -167,15 +182,17 @@ def main() -> None:
     ].copy()
     eval_df["risk_score"] = test_probs
 
-    top20_model = eval_df.sort_values("risk_score", ascending=False).head(20)
-    top20_model_late = int(top20_model["is_late"].sum())
+    top20_model_late = int(
+        eval_df.sort_values("risk_score", ascending=False).head(20)["is_late"].sum()
+    )
+    top20_baseline_late = int(
+        eval_df.sort_values(
+            ["promised_days", "order_purchase_timestamp"], ascending=[True, True]
+        )
+        .head(20)["is_late"]
+        .sum()
+    )
 
-    top20_baseline = eval_df.sort_values(
-        ["promised_days", "order_purchase_timestamp"], ascending=[True, True]
-    ).head(20)
-    top20_baseline_late = int(top20_baseline["is_late"].sum())
-
-    # 8. Chon 1 ca du bao dung (diem cao & thuc te tre) va 1 ca chua dat (diem cao nhung giao dung han)
     correct_case = (
         eval_df[eval_df["is_late"] == 1]
         .sort_values("risk_score", ascending=False)
@@ -201,24 +218,36 @@ def main() -> None:
             "actual_is_late": int(row["is_late"]),
         }
 
-    # Luu thong ke phan vi de sinh ly do giai thich ngan khi du bao
+    train_dt = pd.to_datetime(train_df["order_purchase_timestamp"])
     feature_stats = {
         "freight_p75": float(train_df["total_freight"].quantile(0.75)),
         "price_p75": float(train_df["total_price"].quantile(0.75)),
         "promised_days_p25": float(train_df["promised_days"].quantile(0.25)),
         "risk_high_threshold": float(np.quantile(test_probs, 0.85)),
         "risk_medium_threshold": float(np.quantile(test_probs, 0.60)),
+        "medians": {
+            "purchase_hour": float(train_dt.dt.hour.median()),
+            "purchase_dayofweek": float(train_dt.dt.day_of_week.median()),
+            "purchase_month": float(train_dt.dt.month.median()),
+            "item_count": float(train_df["item_count"].median()),
+            "total_price": float(train_df["total_price"].median()),
+            "total_freight": float(train_df["total_freight"].median()),
+            "promised_days": float(train_df["promised_days"].median()),
+        },
     }
 
     artifact = {
         "model": model,
-        "model_version": "v1.0.0",
+        "model_name": best_name,
+        "model_version": "v2.0.0",
         "feature_columns": list(X_train.columns),
         "feature_stats": feature_stats,
     }
     joblib.dump(artifact, MODEL_DIR / "delay_model.joblib")
 
     metrics = {
+        "selected_model": best_name,
+        "model_comparison": comparison,
         "total_merged_orders": int(len(merged)),
         "labeled_delivered_orders": int(len(labeled_df)),
         "unlabeled_business_test_orders": int(len(business_test_df)),

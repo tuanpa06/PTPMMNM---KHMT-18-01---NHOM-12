@@ -31,20 +31,20 @@ Từ phiên bản `v2.0.0`, hệ thống mở rộng thành hai cổng tách bi�
   - Dùng chung danh mục Tỉnh/Thành, Quận/Huyện và kho/bưu cục trong `php-app/src/geo_data.php` để tự động nhận diện tuyến (`Nội tỉnh / Nội thành`, `Cận vùng (Cùng miền)`, `Liên miền (Khác miền)`).
   - Cước 1 kg đầu tiên theo tuyến Nội tỉnh / Cận vùng / Liên miền: Hỏa tốc `35.000 / 50.000 / 65.000 ₫` (`+8.000 ₫/kg`, cam kết `2/4/6` ngày), Tiêu chuẩn `22.000 / 30.000 / 38.000 ₫` (`+5.000 ₫/kg`, cam kết `4/6/8` ngày), Tiết kiệm `16.000 / 22.000 / 28.000 ₫` (`+3.500 ₫/kg`, cam kết `7/9/11` ngày); phụ thu `+5.000 ₫/kiện` từ kiện thứ 2.
   - Phí bảo hiểm khai giá: miễn phí (`0 ₫`) cho hàng dưới `1.000.000 ₫`; từ `1.000.000 ₫` trở lên tính `0,5%` (làm tròn nghìn đồng).
-  - Khi gọi `POST /predict`, dịch vụ `python-service/app.py` tự nhận diện đơn nhập bằng VNĐ (`total_freight >= 5000` hoặc `total_price >= 10000`) và chia tỷ lệ `5000` để đưa về thang Olist trước khi chấm điểm, tránh lệch phân phối mô hình.
+  - Khi gọi `POST /predict`, dịch vụ `python-service/app.py` tự nhận diện đơn nhập bằng VNĐ (`total_freight >= 5000` hoặc `total_price >= 10000`) và quy đổi tách biệt (`giá hàng / 4000`, `cước vận chuyển / 1000`) để khớp phân vị logistics Olist trước khi chấm điểm, tránh lệch phân phối mô hình.
 
 ### Kết quả đánh giá trên tập kiểm thử (19.294 đơn)
 | Chỉ số | Giá trị |
 | :--- | :--- |
 | Tỷ lệ giao trễ thực tế tập test | `3,49%` |
-| ROC-AUC (`HistGradientBoostingClassifier`) | `0,6354` |
-| Số đơn trễ thật trong **Top-20 mô hình** | `5 / 20` |
+| ROC-AUC (`LogisticRegression` — chọn tốt nhất trong 3 thuật toán so với `HistGradientBoosting` `0,6354` và `RandomForest` `0,6216`) | `0,7106` |
+| Số đơn trễ thật trong **Top-20 mô hình** | `3 / 20` |
 | Số đơn trễ thật trong **Top-20 baseline (hạn giao ngắn nhất)** | `6 / 20` |
-| Ngưỡng phân mức mặc định (có thể chỉnh động tại `/ml_settings.php`) | Cao >= `6,11%`; Trung bình >= `4,83%` |
+| Ngưỡng phân mức mặc định (có thể chỉnh động tại `/ml_settings.php`) | Cao >= `9,76%`; Trung bình >= `8,19%` |
 
-- **Các mức cấu hình nhanh trong `/ml_settings.php`:** Mặc định Olist (`6,11% / 4,83%`), Cân bằng (`12% / 8%`), Cao điểm cuối năm (`16% / 11%`).
-- **Phân tích 1 ca dự báo đúng:** Đơn `90674f59a21207f91a7387785c66f340` (đặt `2018-08-14`, hạn `2018-08-24`, giá `1.999,98`, phí vận chuyển cao `225,71`, hẹn 10 ngày) được mô hình chấm điểm nguy cơ cao `18,77%` và thực tế giao ngày `2018-08-25` (trễ 1 ngày).
-- **Phân tích 1 ca dự báo chưa đạt:** Đơn `372f8e1a08cbd807194b89b3c31a448a` (đặt `2018-08-25`, hạn `2018-08-30`, giá trị lớn `2.300,00`, hẹn ngắn 5 ngày nhưng phí vận chuyển thấp `28,40`) bị mô hình chấm `21,83%` nhưng thực tế giao sớm vào `2018-08-28`. Nguyên nhân do chỉ sử dụng 5 đặc trưng lúc đặt hàng, chưa có dữ liệu khoảng cách địa lý hay năng lực đơn vị vận chuyển.
+- **Các mức cấu hình nhanh trong `/ml_settings.php`:** Mặc định Olist (`9,76% / 8,19%`), Cân bằng (`12% / 8%`), Cao điểm cuối năm (`16% / 11%`).
+- **Phân tích 1 ca dự báo đúng:** Đơn `90674f59a21207f91a7387785c66f340` (đặt `2018-08-14`, hạn `2018-08-24`, giá `1.999,98`, phí vận chuyển cao `225,71`, hẹn 10 ngày) được mô hình chấm điểm nguy cơ cao `94,23%` và thực tế giao ngày `2018-08-25` (trễ 1 ngày).
+- **Phân tích 1 ca dự báo chưa đạt:** Đơn `076d1555fb53a89b0ef4d529e527a0f6` (đặt `2018-07-30`, hạn `2018-08-14`, giá trị lớn `2.338,08`, phí vận chuyển rất cao `375,28`, hẹn 15 ngày) bị mô hình chấm `98,65%` nhưng thực tế giao sớm 6 ngày vào `2018-08-08`. Nguyên nhân do chỉ sử dụng 5 đặc trưng lúc đặt hàng, chưa có dữ liệu khoảng cách địa lý hay năng lực đơn vị vận chuyển.
 
 ## 4. Yêu cầu môi trường và cài đặt từ đầu
 

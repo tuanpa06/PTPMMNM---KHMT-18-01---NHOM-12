@@ -262,7 +262,11 @@ render_header('Cấu hình dự báo', 'ml_settings', $mlStatus);
       <p class="cfg-desc">Điều chỉnh mốc xác suất để phân nhóm đơn hàng. Sau khi lưu, toàn bộ đơn trong CSDL sẽ được cập nhật lại nhãn ngay.</p>
 
       <div class="cfg-presets">
-        <button type="button" class="cfg-btn cfg-btn-sm" onclick="applyPreset(6.11, 4.83)">Mặc định Olist (6.11% / 4.83%)</button>
+        <?php
+          $defHighPct = round((float) ($metrics['thresholds']['high'] ?? 0.0976) * 100, 2);
+          $defMedPct  = round((float) ($metrics['thresholds']['medium'] ?? 0.0819) * 100, 2);
+        ?>
+        <button type="button" class="cfg-btn cfg-btn-sm" onclick="applyPreset(<?= e(number_format($defHighPct, 2, '.', '')) ?>, <?= e(number_format($defMedPct, 2, '.', '')) ?>)">Mặc định Olist (<?= number_format($defHighPct, 2) ?>% / <?= number_format($defMedPct, 2) ?>%)</button>
         <button type="button" class="cfg-btn cfg-btn-sm" onclick="applyPreset(12.0, 8.0)">Cân bằng (12% / 8%)</button>
         <button type="button" class="cfg-btn cfg-btn-sm" onclick="applyPreset(16.0, 11.0)">Cao điểm cuối năm (16% / 11%)</button>
       </div>
@@ -450,8 +454,8 @@ render_header('Cấu hình dự báo', 'ml_settings', $mlStatus);
 
     <div class="spec-grid">
       <div class="spec-item">
-        <label>Thuật toán phân loại</label>
-        <strong>HistGradientBoostingClassifier</strong>
+        <label>Thuật toán phân loại được chọn</label>
+        <strong><?= e((string) ($metrics['selected_model'] ?? 'LogisticRegression')) ?></strong>
       </div>
       <div class="spec-item">
         <label>Mốc cắt thời gian (Train / Test)</label>
@@ -462,6 +466,42 @@ render_header('Cấu hình dự báo', 'ml_settings', $mlStatus);
         <strong><?= number_format((int) ($metrics['total_merged_orders'] ?? 98666), 0, ',', '.') ?> đơn (<?= number_format((int) ($metrics['unlabeled_business_test_orders'] ?? 2196), 0, ',', '.') ?> tách riêng)</strong>
       </div>
     </div>
+
+    <?php if (!empty($metrics['model_comparison']) && is_array($metrics['model_comparison'])): ?>
+      <div style="margin-top:16px; padding-top:14px; border-top:1px solid #f3f4f6;">
+        <div style="font-size:13px; font-weight:600; color:#374151; margin-bottom:8px;">Đối chiếu thực nghiệm 3 thuật toán trên cùng tập kiểm thử (19.294 đơn)</div>
+        <div style="overflow-x:auto;">
+          <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead>
+              <tr style="background:#f9fafb; border-bottom:1px solid #e5e7eb; color:#6b7280; font-size:12px;">
+                <th style="text-align:left; padding:8px 10px;">Thuật toán</th>
+                <th style="text-align:right; padding:8px 10px;">ROC-AUC</th>
+                <th style="text-align:right; padding:8px 10px;">Top-20 đơn trễ</th>
+                <th style="text-align:right; padding:8px 10px;">Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody>
+              <?php foreach ($metrics['model_comparison'] as $mc):
+                $isChosen = (($mc['model'] ?? '') === ($metrics['selected_model'] ?? ''));
+              ?>
+                <tr style="border-bottom:1px solid #f3f4f6; <?= $isChosen ? 'background:#eff6ff;' : '' ?>">
+                  <td style="padding:8px 10px; font-weight:<?= $isChosen ? '700' : '500' ?>; color:#111827;"><?= e((string) ($mc['model'] ?? '')) ?></td>
+                  <td style="padding:8px 10px; text-align:right; font-weight:700; color:<?= $isChosen ? '#1d4ed8' : '#374151' ?>;"><?= number_format((float) ($mc['roc_auc'] ?? 0), 4, ',', '.') ?></td>
+                  <td style="padding:8px 10px; text-align:right;"><?= (int) ($mc['top20_late'] ?? 0) ?>/20</td>
+                  <td style="padding:8px 10px; text-align:right;">
+                    <?php if ($isChosen): ?>
+                      <span style="font-size:11.5px; background:#dbeafe; color:#1d4ed8; padding:2px 8px; border-radius:4px; font-weight:600;">Đang sử dụng</span>
+                    <?php else: ?>
+                      <span style="font-size:11.5px; color:#6b7280;">Đối chiếu</span>
+                    <?php endif; ?>
+                  </td>
+                </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    <?php endif; ?>
   </div>
 
   <div class="cfg-panel">
@@ -471,6 +511,21 @@ render_header('Cấu hình dự báo', 'ml_settings', $mlStatus);
     <?php
       $okCase = $metrics['example_correct_case'] ?? null;
       $badCase = $metrics['example_incorrect_case'] ?? null;
+      $fmtActualDays = static function (?array $c): string {
+          if (!$c || empty($c['delivered_at']) || empty($c['promised_date'])) {
+              return 'Không rõ';
+          }
+          $del = new DateTimeImmutable(substr((string) $c['delivered_at'], 0, 10));
+          $pro = new DateTimeImmutable(substr((string) $c['promised_date'], 0, 10));
+          $diff = (int) $pro->diff($del)->format('%r%a');
+          if ($diff > 0) {
+              return "Giao trễ {$diff} ngày";
+          }
+          if ($diff < 0) {
+              return 'Giao sớm ' . abs($diff) . ' ngày';
+          }
+          return 'Giao đúng ngày hẹn';
+      };
     ?>
     <div class="cfg-case-grid">
       <?php if ($okCase): ?>
@@ -482,7 +537,7 @@ render_header('Cấu hình dự báo', 'ml_settings', $mlStatus);
           <div class="case-row"><span>Mã đơn Olist</span><strong><?= e(substr((string) $okCase['order_id'], 0, 14)) ?>…</strong></div>
           <div class="case-row"><span>Thông số lúc đặt</span><strong>Giá <?= number_format((float) $okCase['total_price'], 0) ?> · Ship <?= number_format((float) $okCase['total_freight'], 1) ?> · Hẹn <?= (int) $okCase['promised_days'] ?> ngày</strong></div>
           <div class="case-row"><span>Xác suất ML dự báo</span><strong style="color:#b91c1c;"><?= number_format((float) $okCase['risk_score'] * 100, 2) ?>% (Nguy cơ cao)</strong></div>
-          <div class="case-row"><span>Kết quả giao thực tế</span><strong>Giao trễ 1 ngày (<?= e(substr((string) $okCase['delivered_at'], 0, 10)) ?> / hạn <?= e((string) $okCase['promised_date']) ?>)</strong></div>
+          <div class="case-row"><span>Kết quả giao thực tế</span><strong><?= e($fmtActualDays($okCase)) ?> (<?= e(substr((string) $okCase['delivered_at'], 0, 10)) ?> / hạn <?= e((string) $okCase['promised_date']) ?>)</strong></div>
         </div>
       <?php endif; ?>
 
@@ -495,7 +550,7 @@ render_header('Cấu hình dự báo', 'ml_settings', $mlStatus);
           <div class="case-row"><span>Mã đơn Olist</span><strong><?= e(substr((string) $badCase['order_id'], 0, 14)) ?>…</strong></div>
           <div class="case-row"><span>Thông số lúc đặt</span><strong>Giá <?= number_format((float) $badCase['total_price'], 0) ?> · Ship <?= number_format((float) $badCase['total_freight'], 1) ?> · Hẹn <?= (int) $badCase['promised_days'] ?> ngày</strong></div>
           <div class="case-row"><span>Xác suất ML dự báo</span><strong style="color:#b91c1c;"><?= number_format((float) $badCase['risk_score'] * 100, 2) ?>% (Nguy cơ cao)</strong></div>
-          <div class="case-row"><span>Kết quả giao thực tế</span><strong>Giao sớm 2 ngày (<?= e(substr((string) $badCase['delivered_at'], 0, 10)) ?> / hạn <?= e((string) $badCase['promised_date']) ?>)</strong></div>
+          <div class="case-row"><span>Kết quả giao thực tế</span><strong><?= e($fmtActualDays($badCase)) ?> (<?= e(substr((string) $badCase['delivered_at'], 0, 10)) ?> / hạn <?= e((string) $badCase['promised_date']) ?>)</strong></div>
         </div>
       <?php endif; ?>
     </div>
