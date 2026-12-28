@@ -12,7 +12,7 @@ for cmd in php python3 mysql curl gunzip; do
   fi
 done
 
-echo "=== [2/5] Khoi tao tep cau hinh va MySQL ==="
+echo "=== [2/5] Khoi tao tep cau hinh, MySQL va migrate v2 ==="
 if [ ! -f config/config.php ]; then
   cp config/config.example.php config/config.php
   echo "Da tao config/config.php tu mau."
@@ -25,6 +25,8 @@ fi
 sudo mysql -e "CREATE DATABASE IF NOT EXISTS delay_tracker CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS 'btl_user'@'localhost' IDENTIFIED BY 'btl_pass123'; GRANT ALL PRIVILEGES ON delay_tracker.* TO 'btl_user'@'localhost'; FLUSH PRIVILEGES;"
 mysql -u btl_user -pbtl_pass123 delay_tracker < database/schema.sql
 php database/seed.php
+php database/migrate_v2.php
+php database/migrate_v2_1.php
 
 echo "=== [3/5] Cai dat moi truong ao Python ==="
 if [ ! -d python-service/.venv ]; then
@@ -52,3 +54,4 @@ python python-service/train.py
 
 echo ""
 echo "=== HOAN TAT CAI DAT! Chay ./scripts/start.sh de khoi dong he thong. ==="
+echo "(Tuy chon) Sau khi start.sh dang chay, nap du lieu demo bang: php database/seed_demo_v2.php"
