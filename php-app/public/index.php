@@ -3,9 +3,20 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/auth.php';
 require_once dirname(__DIR__) . '/src/order_service.php';
+require_once dirname(__DIR__) . '/src/settings_service.php';
 require_once dirname(__DIR__) . '/views/layout.php';
 
-$user = require_login();
+$user = current_user();
+if (!$user) {
+    header('Location: /portal.php');
+    exit;
+}
+if (($user['role'] ?? '') === 'customer') {
+    header('Location: /customer_orders.php');
+    exit;
+}
+
+$pdo = db();
 $flashMessage = '';
 $flashType = 'success';
 
@@ -19,6 +30,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $orderId = (int) ($_POST['order_id'] ?? 0);
             $res = score_single_order($orderId, (int) $user['id'], true);
             if ($res['ok']) {
+                $th = get_ml_thresholds();
+                $pdo->prepare(
+                    "UPDATE orders
+                     SET risk_level = CASE
+                         WHEN risk_score >= :h THEN 'high'
+                         WHEN risk_score >= :m THEN 'medium'
+                         ELSE 'low'
+                     END
+                     WHERE id = :id AND risk_score IS NOT NULL"
+                )->execute([':h' => $th['high'], ':m' => $th['medium'], ':id' => $orderId]);
                 $flashMessage = 'Đã chấm lại điểm nguy cơ thành công (không tạo đơn trùng).';
                 $flashType = 'success';
             } else {
@@ -26,16 +47,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flashType = 'error';
             }
         } elseif ($action === 'retry_all_failed') {
-            $failedIds = db()->query(
+            $failedIds = $pdo->query(
                 'SELECT id FROM orders WHERE delivery_status = "shipping" AND scoring_status IN ("failed", "pending") ORDER BY id ASC'
             )->fetchAll(PDO::FETCH_COLUMN);
 
             $okCount = 0;
             $failCount = 0;
             $lastErr = '';
+            $th = get_ml_thresholds();
+            $reclassStmt = $pdo->prepare(
+                "UPDATE orders
+                 SET risk_level = CASE
+                     WHEN risk_score >= :h THEN 'high'
+                     WHEN risk_score >= :m THEN 'medium'
+                     ELSE 'low'
+                 END
+                 WHERE id = :id AND risk_score IS NOT NULL"
+            );
+
             foreach ($failedIds as $fid) {
                 $res = score_single_order((int) $fid, (int) $user['id'], true);
                 if ($res['ok']) {
+                    $reclassStmt->execute([':h' => $th['high'], ':m' => $th['medium'], ':id' => (int) $fid]);
                     $okCount++;
                 } else {
                     $failCount++;
@@ -53,325 +86,379 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flashMessage = "Chấm lại xong {$okCount} đơn, còn {$failCount} đơn lỗi ({$lastErr}).";
                 $flashType = 'warning';
             }
+        } elseif ($action === 'auto_assign' && $user['role'] === 'leader') {
+            $res = auto_assign_unassigned_orders((int) $user['id']);
+            $flashMessage = $res['ok'] ? (string) $res['message'] : (string) $res['error'];
+            $flashType = $res['ok'] ? 'success' : 'error';
         }
     }
 }
 
 $mlStatus = ml_health();
+$thresholds = get_ml_thresholds();
 
-// Thống kê tổng quan 4 thẻ KPI trên các đơn đang theo dõi
-$kpi = db()->query(
-    'SELECT
-        COUNT(*) AS total_shipping,
-        SUM(CASE WHEN scoring_status = "scored" AND risk_level = "high" THEN 1 ELSE 0 END) AS high_risk_count,
-        SUM(CASE WHEN promised_date < CURDATE() THEN 1 ELSE 0 END) AS overdue_count,
-        SUM(CASE WHEN scoring_status IN ("failed", "pending") THEN 1 ELSE 0 END) AS unscored_count
-     FROM orders
-     WHERE delivery_status = "shipping"'
-)->fetch() ?: [];
-
-$totalShipping = (int) ($kpi['total_shipping'] ?? 0);
-$highRiskCount = (int) ($kpi['high_risk_count'] ?? 0);
-$overdueCount = (int) ($kpi['overdue_count'] ?? 0);
-$unscoredCount = (int) ($kpi['unscored_count'] ?? 0);
-
-// Bộ lọc GET (giữ nguyên qua URL khi mở chi tiết và quay lại)
+// Tham so tab & bo loc
+$tab = (string) ($_GET['tab'] ?? 'all');
+if (!in_array($tab, ['all', 'overdue', 'early_warning', 'mine'], true)) {
+    $tab = 'all';
+}
 $q = trim((string) ($_GET['q'] ?? ''));
-$riskLevel = trim((string) ($_GET['risk_level'] ?? ''));
-$overdueOnly = (string) ($_GET['overdue_only'] ?? '') === '1';
+$riskLevel = (string) ($_GET['risk_level'] ?? '');
 $promisedFrom = trim((string) ($_GET['promised_from'] ?? ''));
 $promisedTo = trim((string) ($_GET['promised_to'] ?? ''));
-$batchId = isset($_GET['batch_id']) && ctype_digit((string) $_GET['batch_id']) ? (int) $_GET['batch_id'] : 0;
+$overdueFilter = (string) ($_GET['overdue'] ?? '');
 
-$where = ['o.delivery_status = "shipping"'];
+// KPI & so dem tab
+$kpiStmt = $pdo->prepare(
+    "SELECT
+        COUNT(*) AS total_shipping,
+        SUM(CASE WHEN risk_level = 'high' THEN 1 ELSE 0 END) AS high_risk_cnt,
+        SUM(CASE WHEN promised_date < CURDATE() THEN 1 ELSE 0 END) AS overdue_cnt,
+        SUM(CASE WHEN promised_date >= CURDATE() AND risk_level = 'high' THEN 1 ELSE 0 END) AS early_warn_cnt,
+        SUM(CASE WHEN scoring_status IN ('failed', 'pending') THEN 1 ELSE 0 END) AS unscored_cnt,
+        SUM(CASE WHEN assigned_to = :uid THEN 1 ELSE 0 END) AS mine_cnt,
+        SUM(CASE WHEN assigned_to IS NULL THEN 1 ELSE 0 END) AS unassigned_cnt
+     FROM orders
+     WHERE delivery_status = 'shipping'"
+);
+$kpiStmt->execute([':uid' => (int) $user['id']]);
+$kpi = $kpiStmt->fetch() ?: [];
+
+// Xay dung truy van danh sach
+$where = ["o.delivery_status = 'shipping'"];
 $params = [];
 
+if ($tab === 'overdue') {
+    $where[] = 'o.promised_date < CURDATE()';
+} elseif ($tab === 'early_warning') {
+    $where[] = "o.promised_date >= CURDATE() AND o.risk_level = 'high'";
+} elseif ($tab === 'mine') {
+    $where[] = 'o.assigned_to = :mine_uid';
+    $params[':mine_uid'] = (int) $user['id'];
+}
+
 if ($q !== '') {
-    $where[] = 'o.order_code LIKE :q';
+    $where[] = '(o.order_code LIKE :q OR o.receiver_name LIKE :q)';
     $params[':q'] = '%' . $q . '%';
 }
-
 if (in_array($riskLevel, ['high', 'medium', 'low'], true)) {
-    $where[] = 'o.scoring_status = "scored" AND o.risk_level = :risk_level';
-    $params[':risk_level'] = $riskLevel;
-} elseif ($riskLevel === 'unscored') {
-    $where[] = 'o.scoring_status IN ("failed", "pending")';
+    $where[] = 'o.risk_level = :rl';
+    $params[':rl'] = $riskLevel;
 }
-
-if ($overdueOnly) {
-    $where[] = 'o.promised_date < CURDATE()';
-}
-
 if ($promisedFrom !== '' && parse_date_strict($promisedFrom) !== null) {
-    $where[] = 'o.promised_date >= :promised_from';
-    $params[':promised_from'] = $promisedFrom;
+    $where[] = 'o.promised_date >= :pfrom';
+    $params[':pfrom'] = $promisedFrom;
 }
-
 if ($promisedTo !== '' && parse_date_strict($promisedTo) !== null) {
-    $where[] = 'o.promised_date <= :promised_to';
-    $params[':promised_to'] = $promisedTo;
+    $where[] = 'o.promised_date <= :pto';
+    $params[':pto'] = $promisedTo;
+}
+if ($overdueFilter === 'overdue') {
+    $where[] = 'o.promised_date < CURDATE()';
+} elseif ($overdueFilter === 'on_track') {
+    $where[] = 'o.promised_date >= CURDATE()';
 }
 
-if ($batchId > 0) {
-    $where[] = 'o.import_batch_id = :batch_id';
-    $params[':batch_id'] = $batchId;
+$whereSql = implode(' AND ', $where);
+$orderBy = ($tab === 'early_warning')
+    ? 'COALESCE(o.risk_score, -1) DESC, o.promised_date ASC'
+    : '(o.promised_date < CURDATE()) DESC, COALESCE(o.risk_score, -1) DESC, o.promised_date ASC';
+
+$listStmt = $pdo->prepare(
+    "SELECT o.*, u.full_name AS assignee_name
+     FROM orders o
+     LEFT JOIN users u ON u.id = o.assigned_to
+     WHERE {$whereSql}
+     ORDER BY {$orderBy}
+     LIMIT 120"
+);
+$listStmt->execute($params);
+$orders = $listStmt->fetchAll();
+
+$currentReturnUrl = $_SERVER['REQUEST_URI'] ?? '/index.php';
+
+function stage_short_label(string $stage): string
+{
+    return match ($stage) {
+        'created'          => 'Mới tiếp nhận',
+        'picked_up'        => 'Đã lấy hàng',
+        'in_hub'           => 'Tại kho phân loại',
+        'out_for_delivery' => 'Đang phát hàng',
+        default            => 'Đang trung chuyển',
+    };
 }
 
-$sql = 'SELECT o.*, u.full_name AS assignee_name
-        FROM orders o
-        LEFT JOIN users u ON u.id = o.assigned_to
-        WHERE ' . implode(' AND ', $where) . '
-        ORDER BY (o.risk_score IS NULL) ASC, o.risk_score DESC, o.promised_date ASC, o.id DESC';
-
-$stmt = db()->prepare($sql);
-$stmt->execute($params);
-$orders = $stmt->fetchAll();
-
-$currentUrl = (string) ($_SERVER['REQUEST_URI'] ?? '/index.php');
-
-render_header('Danh sách cần theo dõi', 'watchlist', $mlStatus);
+render_header('Đơn hàng cần theo dõi', 'watchlist', $mlStatus);
 ?>
-<div class="page-header">
+<style>
+  .wl-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+  .wl-head h1 { margin: 0 0 2px; font-size: 21px; font-weight: 700; color: #111827; }
+  .wl-head p { margin: 0; font-size: 13.5px; color: #6b7280; }
+  .wl-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .wl-btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 13px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; border: 1px solid #d1d5db; background: #fff; color: #1f2937; }
+  .wl-btn:hover { background: #f9fafb; }
+  .wl-btn-primary { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+  .wl-btn-primary:hover { background: #1e40af; }
+  .wl-btn-sm { padding: 5px 10px; font-size: 12.5px; }
+
+  .wl-kpi-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+  @media (max-width: 960px) { .wl-kpi-row { grid-template-columns: repeat(2, 1fr); } }
+  .wl-kpi { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 14px 16px; }
+  .wl-kpi-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: #6b7280; font-weight: 500; }
+  .wl-kpi-top .material-symbols-outlined { font-size: 19px; color: #9ca3af; }
+  .wl-kpi-num { font-size: 25px; font-weight: 700; color: #111827; margin: 6px 0 2px; }
+  .wl-kpi-sub { font-size: 12px; color: #6b7280; }
+
+  .wl-tabs { display: flex; gap: 4px; border-bottom: 1px solid #e5e7eb; margin-bottom: 16px; flex-wrap: wrap; }
+  .wl-tab { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; font-size: 13px; font-weight: 600; color: #6b7280; text-decoration: none; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .wl-tab:hover { color: #111827; }
+  .wl-tab.active { color: #1d4ed8; border-bottom-color: #1d4ed8; }
+  .wl-tab-cnt { background: #f3f4f6; color: #374151; font-size: 11px; padding: 1px 7px; border-radius: 999px; }
+  .wl-tab.active .wl-tab-cnt { background: #eff6ff; color: #1d4ed8; }
+
+  .wl-panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+  .wl-filter-grid { display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr 1fr auto; gap: 10px; align-items: end; }
+  @media (max-width: 1080px) { .wl-filter-grid { grid-template-columns: repeat(2, 1fr); } }
+  .wl-field label { display: block; font-size: 12px; font-weight: 600; color: #4b5563; margin-bottom: 4px; }
+  .wl-input, .wl-select { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; background: #fff; color: #111827; }
+
+  .wl-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .wl-tbl th { text-align: left; padding: 9px 8px; background: #f9fafb; border-bottom: 1px solid #e5e7eb; color: #6b7280; font-size: 11.5px; text-transform: uppercase; font-weight: 600; }
+  .wl-tbl td { padding: 11px 8px; border-bottom: 1px solid #f3f4f6; vertical-align: middle; color: #1f2937; }
+  .wl-tbl tr:last-child td { border-bottom: none; }
+  .wl-tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; }
+  .wl-tag-high { background: #fef2f2; color: #b91c1c; }
+  .wl-tag-med  { background: #fffbeb; color: #b45309; }
+  .wl-tag-low  { background: #f0fdf4; color: #15803d; }
+  .wl-tag-gray { background: #f3f4f6; color: #374151; }
+  .wl-tag-blue { background: #eff6ff; color: #1d4ed8; }
+  .wl-notice { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; border: 1px solid; }
+</style>
+
+<div class="wl-head">
   <div>
-    <h1 class="page-title">Bảng theo dõi đơn cần xử lý</h1>
-    <p class="page-subtitle">
-      Ưu tiên các đơn đang giao theo điểm nguy cơ giao trễ từ mô hình ML. Đơn đã giao hoặc đã hủy tự động rời danh sách.
-    </p>
+    <h1>Danh sách đơn cần theo dõi</h1>
+    <p>Ưu tiên đơn quá hạn thực tế và đơn có điểm nguy cơ ML cao (ngưỡng Cao ≥ <?= number_format($thresholds['high'] * 100, 2) ?>%)</p>
   </div>
-  <a class="btn" href="/import.php">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <line x1="12" y1="5" x2="12" y2="19"/>
-      <line x1="5" y1="12" x2="19" y2="12"/>
-    </svg>
-    <span>Nhập CSV đơn mới</span>
+  <div class="wl-actions">
+    <?php if ((int) ($kpi['unscored_cnt'] ?? 0) > 0): ?>
+      <form method="post" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+        <input type="hidden" name="action" value="retry_all_failed">
+        <button type="submit" class="wl-btn">
+          <span class="material-symbols-outlined">refresh</span>
+          <span>Chấm lại <?= (int) $kpi['unscored_cnt'] ?> đơn</span>
+        </button>
+      </form>
+    <?php endif; ?>
+    <?php if ($user['role'] === 'leader' && (int) ($kpi['unassigned_cnt'] ?? 0) > 0): ?>
+      <form method="post" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+        <input type="hidden" name="action" value="auto_assign">
+        <button type="submit" class="wl-btn">
+          <span class="material-symbols-outlined">assignment_ind</span>
+          <span>Chia tự động (<?= (int) $kpi['unassigned_cnt'] ?>)</span>
+        </button>
+      </form>
+    <?php endif; ?>
+    <a href="/import.php" class="wl-btn wl-btn-primary">
+      <span class="material-symbols-outlined">upload_file</span>
+      <span>Nhập lô CSV</span>
+    </a>
+  </div>
+</div>
+
+<?php if ($flashMessage !== ''): ?>
+  <?php
+    $nStyle = match ($flashType) {
+        'error'   => 'background:#fef2f2; border-color:#fecaca; color:#991b1b;',
+        'warning' => 'background:#fffbeb; border-color:#fde68a; color:#92400e;',
+        default   => 'background:#f0fdf4; border-color:#bbf7d0; color:#166534;',
+    };
+  ?>
+  <div class="wl-notice" style="<?= $nStyle ?>"><?= e($flashMessage) ?></div>
+<?php endif; ?>
+
+<div class="wl-kpi-row">
+  <div class="wl-kpi">
+    <div class="wl-kpi-top">
+      <span>Đang cần theo dõi</span>
+      <span class="material-symbols-outlined">local_shipping</span>
+    </div>
+    <div class="wl-kpi-num"><?= (int) ($kpi['total_shipping'] ?? 0) ?></div>
+    <div class="wl-kpi-sub">Đơn chưa giao xong</div>
+  </div>
+  <div class="wl-kpi">
+    <div class="wl-kpi-top">
+      <span>Quá hạn thực tế</span>
+      <span class="material-symbols-outlined">schedule</span>
+    </div>
+    <div class="wl-kpi-num" style="color:#b91c1c;"><?= (int) ($kpi['overdue_cnt'] ?? 0) ?></div>
+    <div class="wl-kpi-sub">Đã vượt ngày hẹn giao</div>
+  </div>
+  <div class="wl-kpi">
+    <div class="wl-kpi-top">
+      <span>Nguy cơ cao (ML)</span>
+      <span class="material-symbols-outlined">warning</span>
+    </div>
+    <div class="wl-kpi-num"><?= (int) ($kpi['high_risk_cnt'] ?? 0) ?></div>
+    <div class="wl-kpi-sub">So với TB Olist <?= number_format($thresholds['baseline'] * 100, 2) ?>%</div>
+  </div>
+  <div class="wl-kpi">
+    <div class="wl-kpi-top">
+      <span>Chưa chấm điểm ML</span>
+      <span class="material-symbols-outlined">sync_problem</span>
+    </div>
+    <div class="wl-kpi-num"><?= (int) ($kpi['unscored_cnt'] ?? 0) ?></div>
+    <div class="wl-kpi-sub">Chờ dịch vụ Python xử lý</div>
+  </div>
+</div>
+
+<div class="wl-tabs">
+  <a href="/index.php?tab=all" class="wl-tab <?= $tab === 'all' ? 'active' : '' ?>">
+    <span>Tất cả đang giao</span>
+    <span class="wl-tab-cnt"><?= (int) ($kpi['total_shipping'] ?? 0) ?></span>
+  </a>
+  <a href="/index.php?tab=overdue" class="wl-tab <?= $tab === 'overdue' ? 'active' : '' ?>">
+    <span>Quá hạn khẩn cấp</span>
+    <span class="wl-tab-cnt"><?= (int) ($kpi['overdue_cnt'] ?? 0) ?></span>
+  </a>
+  <a href="/index.php?tab=early_warning" class="wl-tab <?= $tab === 'early_warning' ? 'active' : '' ?>">
+    <span>Cảnh báo sớm (ML)</span>
+    <span class="wl-tab-cnt"><?= (int) ($kpi['early_warn_cnt'] ?? 0) ?></span>
+  </a>
+  <a href="/index.php?tab=mine" class="wl-tab <?= $tab === 'mine' ? 'active' : '' ?>">
+    <span>Việc của tôi</span>
+    <span class="wl-tab-cnt"><?= (int) ($kpi['mine_cnt'] ?? 0) ?></span>
   </a>
 </div>
 
-<section class="kpi-grid" aria-label="Tổng quan đơn đang theo dõi">
-  <div class="kpi-card">
-    <div>
-      <div class="kpi-label">Đang cần theo dõi</div>
-      <div class="kpi-value"><?= $totalShipping ?></div>
-      <div class="kpi-note">Tổng đơn chưa giao</div>
+<div class="wl-panel">
+  <form method="get" action="/index.php" class="wl-filter-grid">
+    <input type="hidden" name="tab" value="<?= e($tab) ?>">
+    <div class="wl-field">
+      <label for="fQ">Mã đơn / Người nhận</label>
+      <input id="fQ" type="text" name="q" class="wl-input" placeholder="Tìm mã đơn..." value="<?= e($q) ?>">
     </div>
-    <span class="kpi-icon indigo" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
-      </svg>
-    </span>
-  </div>
-
-  <div class="kpi-card">
-    <div>
-      <div class="kpi-label">Nguy cơ cao (ML)</div>
-      <div class="kpi-value" style="color:var(--danger);"><?= $highRiskCount ?></div>
-      <div class="kpi-note">Cần ưu tiên kiểm tra sớm</div>
-    </div>
-    <span class="kpi-icon red" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-        <line x1="12" y1="9" x2="12" y2="13"/>
-        <line x1="12" y1="17" x2="12.01" y2="17"/>
-      </svg>
-    </span>
-  </div>
-
-  <div class="kpi-card">
-    <div>
-      <div class="kpi-label">Đã quá hạn thực tế</div>
-      <div class="kpi-value" style="color:#991b1b;"><?= $overdueCount ?></div>
-      <div class="kpi-note">Vượt ngày hẹn giao</div>
-    </div>
-    <span class="kpi-icon amber" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10"/>
-        <polyline points="12 6 12 12 16 14"/>
-      </svg>
-    </span>
-  </div>
-
-  <div class="kpi-card">
-    <div>
-      <div class="kpi-label">Chưa chấm điểm ML</div>
-      <div class="kpi-value"><?= $unscoredCount ?></div>
-      <div class="kpi-note">Chờ dịch vụ Python chấm lại</div>
-    </div>
-    <span class="kpi-icon slate" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="23 4 23 10 17 10"/>
-        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-      </svg>
-    </span>
-  </div>
-</section>
-
-<?php if ($flashMessage !== ''): ?>
-  <div class="alert alert-<?= e($flashType) ?>" role="status">
-    <?= e($flashMessage) ?>
-  </div>
-<?php endif; ?>
-
-<?php if (!$mlStatus['ok']): ?>
-  <div class="alert alert-warning" role="alert">
-    <strong>Dịch vụ Python đang gián đoạn:</strong> <?= e($mlStatus['error']) ?>.
-    Dữ liệu đơn hàng trong MySQL vẫn được giữ nguyên; khi Python hoạt động lại, bấm nút chấm lại bên dưới.
-  </div>
-<?php endif; ?>
-
-<?php if ($unscoredCount > 0): ?>
-  <div class="alert alert-warning" role="alert" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.75rem;">
-    <span>Hiện có <strong><?= $unscoredCount ?></strong> đơn đang giao chưa có điểm nguy cơ (do dịch vụ Python lỗi hoặc hết thời gian chờ).</span>
-    <form method="post" action="<?= e($currentUrl) ?>" class="inline-form">
-      <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-      <input type="hidden" name="action" value="retry_all_failed">
-      <button class="btn btn-warning btn-sm" type="submit">Chấm lại tất cả (<?= $unscoredCount ?>)</button>
-    </form>
-  </div>
-<?php endif; ?>
-
-<section class="card">
-  <form method="get" action="/index.php" class="filter-bar">
-    <div class="form-group" style="margin-bottom:0;">
-      <label for="q">Mã đơn hàng</label>
-      <input id="q" name="q" type="text" placeholder="Tìm mã đơn..." value="<?= e($q) ?>">
-    </div>
-    <div class="form-group" style="margin-bottom:0;">
-      <label for="risk_level">Mức nguy cơ ML</label>
-      <select id="risk_level" name="risk_level">
+    <div class="wl-field">
+      <label for="fRisk">Mức nguy cơ ML</label>
+      <select id="fRisk" name="risk_level" class="wl-select">
         <option value="">Tất cả mức</option>
         <option value="high" <?= $riskLevel === 'high' ? 'selected' : '' ?>>Nguy cơ cao</option>
-        <option value="medium" <?= $riskLevel === 'medium' ? 'selected' : '' ?>>Nguy cơ trung bình</option>
+        <option value="medium" <?= $riskLevel === 'medium' ? 'selected' : '' ?>>Trung bình</option>
         <option value="low" <?= $riskLevel === 'low' ? 'selected' : '' ?>>Nguy cơ thấp</option>
-        <option value="unscored" <?= $riskLevel === 'unscored' ? 'selected' : '' ?>>Chưa chấm điểm</option>
       </select>
     </div>
-    <div class="form-group" style="margin-bottom:0;">
-      <label for="promised_from">Hạn giao từ</label>
-      <input id="promised_from" name="promised_from" type="date" value="<?= e($promisedFrom) ?>">
+    <div class="wl-field">
+      <label for="fFrom">Hạn giao từ</label>
+      <input id="fFrom" type="date" name="promised_from" class="wl-input" value="<?= e($promisedFrom) ?>">
     </div>
-    <div class="form-group" style="margin-bottom:0;">
-      <label for="promised_to">Hạn giao đến</label>
-      <input id="promised_to" name="promised_to" type="date" value="<?= e($promisedTo) ?>">
+    <div class="wl-field">
+      <label for="fTo">Hạn giao đến</label>
+      <input id="fTo" type="date" name="promised_to" class="wl-input" value="<?= e($promisedTo) ?>">
     </div>
-    <div class="form-group" style="margin-bottom:0;">
-      <label for="overdue_only">Quá hạn thực tế</label>
-      <select id="overdue_only" name="overdue_only">
+    <div class="wl-field">
+      <label for="fOv">Quá hạn thực tế</label>
+      <select id="fOv" name="overdue" class="wl-select">
         <option value="">Tất cả</option>
-        <option value="1" <?= $overdueOnly ? 'selected' : '' ?>>Chỉ đơn quá hạn</option>
+        <option value="overdue" <?= $overdueFilter === 'overdue' ? 'selected' : '' ?>>Đã quá hạn</option>
+        <option value="on_track" <?= $overdueFilter === 'on_track' ? 'selected' : '' ?>>Còn hạn</option>
       </select>
     </div>
-    <?php if ($batchId > 0): ?>
-      <input type="hidden" name="batch_id" value="<?= $batchId ?>">
-    <?php endif; ?>
-    <div class="filter-actions">
-      <button class="btn" type="submit">Lọc</button>
-      <a class="btn btn-secondary" href="/index.php">Đặt lại</a>
+    <div style="display:flex; gap:6px;">
+      <button type="submit" class="wl-btn wl-btn-primary">Lọc</button>
+      <a href="/index.php?tab=<?= urlencode($tab) ?>" class="wl-btn">Đặt lại</a>
     </div>
   </form>
-</section>
+</div>
 
-<section class="card" style="padding:1.25rem;">
-  <div class="card-header">
-    <h2 class="card-title">Danh sách ưu tiên (<span class="num"><?= count($orders) ?></span> đơn)</h2>
-    <?php if ($batchId > 0): ?>
-      <span class="badge badge-info">Đang lọc theo đợt nhập #<?= $batchId ?></span>
+<div class="wl-panel" style="padding:0; overflow:hidden;">
+  <div style="padding:14px 18px; border-bottom:1px solid #f3f4f6; display:flex; justify-content:space-between; align-items:center;">
+    <strong style="font-size:14.5px; color:#111827;">Danh sách ưu tiên (<?= count($orders) ?> đơn)</strong>
+    <?php if ($user['role'] === 'leader'): ?>
+      <a href="/ml_settings.php" style="font-size:12.5px; color:#1d4ed8; font-weight:500;">Chỉnh ngưỡng ML</a>
     <?php endif; ?>
   </div>
-
-  <?php if (empty($orders)): ?>
-    <div class="empty-state">
-      <strong>Không có đơn hàng nào khớp bộ lọc hiện tại</strong>
-      Hãy nhập thêm tệp CSV mới hoặc bấm "Đặt lại" để xem toàn bộ danh sách đang theo dõi.
-    </div>
-  <?php else: ?>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Mã đơn</th>
-            <th>Ngày đặt / Hạn giao</th>
-            <th>Thông tin đơn</th>
-            <th>Nguy cơ giao trễ (ML)</th>
-            <th>Quá hạn thực tế</th>
-            <th>Trạng thái</th>
-            <th>Phụ trách</th>
-            <th style="text-align:right;">Thao tác</th>
-          </tr>
-        </thead>
-        <tbody>
-          <?php foreach ($orders as $ord): ?>
-            <?php
-              $overdue = compute_overdue_info($ord);
-              $scorePct = $ord['risk_score'] !== null ? min(100, max(0, ((float) $ord['risk_score']) * 100)) : 0;
-              $barWidth = max(6, min(100, $scorePct * 3));
-            ?>
+  <div style="overflow-x:auto;">
+    <table class="wl-tbl">
+      <thead>
+        <tr>
+          <th>Mã vận đơn</th>
+          <th>Ngày đặt / Hạn giao</th>
+          <th>Thông tin kiện</th>
+          <th>Nguy cơ giao trễ (ML)</th>
+          <th>Tiến độ hạn</th>
+          <th>Chặng hiện tại</th>
+          <th>Phụ trách</th>
+          <th style="text-align:right;">Thao tác</th>
+        </tr>
+      </thead>
+      <tbody>
+        <?php if (empty($orders)): ?>
+          <tr><td colspan="8" style="text-align:center; color:#6b7280; padding:28px;">Không có vận đơn nào phù hợp với bộ lọc hiện tại.</td></tr>
+        <?php else: ?>
+          <?php foreach ($orders as $ord):
+            $ov = compute_overdue_info($ord);
+            $hasScore = $ord['risk_score'] !== null && $ord['scoring_status'] === 'scored';
+            $lvlClass = match ($ord['risk_level']) {
+                'high'   => 'wl-tag-high',
+                'medium' => 'wl-tag-med',
+                'low'    => 'wl-tag-low',
+                default  => 'wl-tag-gray',
+            };
+          ?>
             <tr>
               <td>
-                <strong style="color:var(--text);"><?= e($ord['order_code']) ?></strong>
-                <div class="text-muted num">Hẹn <?= (int) $ord['promised_days'] ?> ngày</div>
-              </td>
-              <td class="num">
-                <div class="text-muted">Đặt: <?= e($ord['purchased_at']) ?></div>
-                <div>Hạn: <strong><?= e($ord['promised_date']) ?></strong></div>
-              </td>
-              <td class="num">
-                <div><strong><?= (int) $ord['item_count'] ?></strong> mặt hàng</div>
-                <div class="text-muted">
-                  Giá: <?= number_format((float) $ord['total_price'], 2) ?> · Ship: <?= number_format((float) $ord['total_freight'], 2) ?>
-                </div>
+                <strong><?= e($ord['order_code']) ?></strong>
+                <div style="font-size:12px; color:#6b7280;">Hẹn <?= (int) $ord['promised_days'] ?> ngày<?= $ord['receiver_name'] ? ' · ' . e($ord['receiver_name']) : '' ?></div>
               </td>
               <td>
-                <?php if ($ord['scoring_status'] === 'scored' && $ord['risk_score'] !== null): ?>
-                  <span class="badge badge-<?= e($ord['risk_level'] ?? 'low') ?> num">
-                    <?= e(risk_level_label($ord['risk_level'])) ?> · <?= number_format($scorePct, 1) ?>%
-                  </span>
-                  <div class="risk-meter" aria-hidden="true">
-                    <div class="risk-meter-fill <?= e($ord['risk_level'] ?? 'low') ?>" style="width:<?= number_format($barWidth, 1) ?>%;"></div>
+                <div style="font-size:12px; color:#6b7280;"><?= e(substr((string) $ord['purchased_at'], 0, 16)) ?></div>
+                <div>Hạn: <strong><?= e($ord['promised_date']) ?></strong></div>
+              </td>
+              <td>
+                <div><strong><?= (int) $ord['item_count'] ?></strong> kiện</div>
+                <div style="font-size:12px; color:#6b7280;">Giá: <?= number_format((float) $ord['total_price'], 0) ?> · Ship: <?= number_format((float) $ord['total_freight'], 1) ?></div>
+              </td>
+              <td>
+                <?php if ($hasScore):
+                  $scorePct = number_format((float) $ord['risk_score'] * 100, 1) . '%';
+                  $rel = format_relative_risk((float) $ord['risk_score'], $thresholds['baseline']);
+                ?>
+                  <div>
+                    <span class="wl-tag <?= $lvlClass ?>"><?= e(risk_level_label($ord['risk_level'])) ?> · <?= e($scorePct) ?></span>
+                    <?php if ($rel !== ''): ?>
+                      <span style="font-size:11.5px; color:#6b7280; margin-left:4px;">(<?= e($rel) ?>)</span>
+                    <?php endif; ?>
                   </div>
                   <?php if (!empty($ord['risk_reasons'])): ?>
-                    <div class="text-muted" style="margin-top:0.3rem;max-width:240px;"><?= e($ord['risk_reasons']) ?></div>
+                    <div style="font-size:12px; color:#6b7280; margin-top:3px;"><?= e($ord['risk_reasons']) ?></div>
                   <?php endif; ?>
                 <?php else: ?>
-                  <span class="badge badge-failed">Chưa chấm điểm</span>
-                  <?php if (!empty($ord['scoring_error'])): ?>
-                    <div class="text-muted" style="margin-top:0.25rem;color:#92400e;max-width:240px;"><?= e($ord['scoring_error']) ?></div>
-                  <?php endif; ?>
-                  <form method="post" action="<?= e($currentUrl) ?>" class="inline-form" style="display:block;margin-top:0.4rem;">
+                  <span class="wl-tag wl-tag-gray">Chưa chấm điểm</span>
+                  <form method="post" style="display:inline; margin-left:4px;">
                     <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
                     <input type="hidden" name="action" value="retry_single">
                     <input type="hidden" name="order_id" value="<?= (int) $ord['id'] ?>">
-                    <button class="btn btn-warning btn-sm" type="submit">Thử chấm lại</button>
+                    <button type="submit" class="wl-btn wl-btn-sm" style="padding:2px 7px; font-size:11.5px;">Chấm lại</button>
                   </form>
                 <?php endif; ?>
               </td>
               <td>
-                <?php if ($overdue['is_overdue']): ?>
-                  <span class="badge badge-overdue"><?= e($overdue['label']) ?></span>
-                <?php else: ?>
-                  <span class="badge badge-neutral"><?= e($overdue['label']) ?></span>
-                <?php endif; ?>
+                <span class="wl-tag <?= $ov['is_overdue'] ? 'wl-tag-high' : 'wl-tag-gray' ?>"><?= e($ov['label']) ?></span>
               </td>
               <td>
-                <span class="badge badge-info"><?= e(delivery_status_label((string) $ord['delivery_status'])) ?></span>
+                <span class="wl-tag wl-tag-blue"><?= e(stage_short_label((string) ($ord['current_stage'] ?? 'in_transit'))) ?></span>
               </td>
-              <td>
-                <?php if ($ord['assignee_name']): ?>
-                  <span style="font-weight:500;"><?= e($ord['assignee_name']) ?></span>
-                <?php else: ?>
-                  <span class="text-muted">Chưa phân công</span>
-                <?php endif; ?>
-              </td>
-              <td style="text-align:right;white-space:nowrap;">
-                <a class="btn btn-secondary btn-sm" href="/order_detail.php?id=<?= (int) $ord['id'] ?>&return_to=<?= urlencode($currentUrl) ?>">
-                  Chi tiết
-                </a>
+              <td><?= e($ord['assignee_name'] ?: 'Chưa giao') ?></td>
+              <td style="text-align:right; white-space:nowrap;">
+                <a href="/order_detail.php?id=<?= (int) $ord['id'] ?>&amp;return_to=<?= urlencode($currentReturnUrl) ?>" class="wl-btn wl-btn-sm">Chi tiết</a>
               </td>
             </tr>
           <?php endforeach; ?>
-        </tbody>
-      </table>
-    </div>
-  <?php endif; ?>
-</section>
-<?php
-render_footer();
+        <?php endif; ?>
+      </tbody>
+    </table>
+  </div>
+</div>
+<?php render_footer(); ?>

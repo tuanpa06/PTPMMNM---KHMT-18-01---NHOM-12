@@ -3,9 +3,16 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/auth.php';
 require_once dirname(__DIR__) . '/src/order_service.php';
+require_once dirname(__DIR__) . '/src/settings_service.php';
+require_once dirname(__DIR__) . '/src/geo_data.php';
 require_once dirname(__DIR__) . '/views/layout.php';
 
 $user = require_login();
+if (($user['role'] ?? '') === 'customer') {
+    header('Location: /customer_orders.php');
+    exit;
+}
+
 $pdo = db();
 
 $orderId = isset($_GET['id']) && ctype_digit((string) $_GET['id']) ? (int) $_GET['id'] : 0;
@@ -15,7 +22,6 @@ if ($orderId <= 0) {
     exit;
 }
 
-// Giữ đường dẫn quay lại bộ lọc trước đó (chỉ chấp nhận đường dẫn nội bộ)
 $rawReturn = (string) ($_GET['return_to'] ?? $_POST['return_to'] ?? '/index.php');
 $returnTo = (str_starts_with($rawReturn, '/') && !str_starts_with($rawReturn, '//'))
     ? $rawReturn
@@ -38,6 +44,25 @@ function fetch_order_by_id(PDO $pdo, int $id): ?array
     return $row ?: null;
 }
 
+function tracking_stage_options(): array
+{
+    return [
+        'picked_up'        => 'Bưu tá đã lấy hàng thành công',
+        'in_hub'           => 'Đã nhập kho phân loại khu vực',
+        'in_transit'       => 'Đang trung chuyển liên tỉnh',
+        'out_for_delivery' => 'Bưu tá đang đi giao hàng',
+    ];
+}
+
+function detail_service_label(?string $type): string
+{
+    return match ($type) {
+        'express' => 'Chuyển phát Hỏa tốc',
+        'economy' => 'Chuyển phát Tiết kiệm',
+        default   => 'Chuyển phát Tiêu chuẩn',
+    };
+}
+
 $order = fetch_order_by_id($pdo, $orderId);
 if (!$order) {
     http_response_code(404);
@@ -51,12 +76,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $flashType = 'error';
     } else {
         $action = (string) ($_POST['action'] ?? '');
+        $isFinalized = in_array((string) $order['delivery_status'], ['delivered', 'canceled'], true);
+        $isAssignedToMe = ((int) ($order['assigned_to'] ?? 0) === (int) $user['id']);
 
-        // 1. Phân công / Đổi người phụ trách (chỉ Trưởng nhóm)
+        // 1. Phân công / Đổi người phụ trách (chỉ Quản trị, đơn chưa chốt)
         if ($action === 'assign') {
             if ($user['role'] !== 'leader') {
                 http_response_code(403);
                 $flashMessage = 'Chỉ Trưởng nhóm mới có quyền phân công hoặc đổi người phụ trách.';
+                $flashType = 'error';
+            } elseif ($isFinalized) {
+                $flashMessage = 'Đơn hàng đã chốt kết quả, không thể phân công lại.';
                 $flashType = 'error';
             } else {
                 $assigneeId = isset($_POST['assigned_to']) && ctype_digit((string) $_POST['assigned_to'])
@@ -81,12 +111,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $targetUser = null;
                 if ($validInput && $assigneeId > 0) {
-                    $uStmt = $pdo->prepare('SELECT id, full_name FROM users WHERE id = :id AND is_active = 1 LIMIT 1');
+                    $uStmt = $pdo->prepare(
+                        "SELECT id, full_name FROM users WHERE id = :id AND role IN ('leader', 'staff') AND is_active = 1 LIMIT 1"
+                    );
                     $uStmt->execute([':id' => $assigneeId]);
                     $targetUser = $uStmt->fetch() ?: null;
                     if (!$targetUser) {
                         $validInput = false;
-                        $flashMessage = 'Người phụ trách được chọn không tồn tại.';
+                        $flashMessage = 'Người phụ trách được chọn không hợp lệ.';
                         $flashType = 'error';
                     }
                 } elseif ($validInput) {
@@ -103,22 +135,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     $pdo->beginTransaction();
                     try {
-                        $upd = $pdo->prepare('UPDATE orders SET assigned_to = :assigned_to WHERE id = :id');
-                        $upd->execute([
-                            ':assigned_to' => (int) $targetUser['id'],
-                            ':id' => $orderId,
-                        ]);
+                        $pdo->prepare('UPDATE orders SET assigned_to = :assigned_to WHERE id = :id')
+                            ->execute([':assigned_to' => (int) $targetUser['id'], ':id' => $orderId]);
 
-                        $logStmt = $pdo->prepare(
+                        $pdo->prepare(
                             'INSERT INTO order_logs (order_id, actor_id, action_type, assigned_to_id, next_check_at, note)
                              VALUES (:order_id, :actor_id, "assign", :assigned_to_id, :next_check_at, :note)'
-                        );
-                        $logStmt->execute([
-                            ':order_id' => $orderId,
-                            ':actor_id' => (int) $user['id'],
+                        )->execute([
+                            ':order_id'       => $orderId,
+                            ':actor_id'       => (int) $user['id'],
                             ':assigned_to_id' => (int) $targetUser['id'],
-                            ':next_check_at' => $nextCheckFormatted,
-                            ':note' => $logNote,
+                            ':next_check_at'  => $nextCheckFormatted,
+                            ':note'           => $logNote,
                         ]);
 
                         $pdo->commit();
@@ -133,7 +161,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
-        // 2. Thêm ghi chú xử lý & lịch kiểm tra tiếp theo
+        // 2. Thêm ghi chú xử lý nội bộ
         elseif ($action === 'add_note') {
             $note = trim((string) ($_POST['note'] ?? ''));
             $nextCheckRaw = trim((string) ($_POST['next_check_at'] ?? ''));
@@ -156,16 +184,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 if ($validDate) {
-                    $logStmt = $pdo->prepare(
+                    $pdo->prepare(
                         'INSERT INTO order_logs (order_id, actor_id, action_type, assigned_to_id, next_check_at, note)
                          VALUES (:order_id, :actor_id, "note", :assigned_to_id, :next_check_at, :note)'
-                    );
-                    $logStmt->execute([
-                        ':order_id' => $orderId,
-                        ':actor_id' => (int) $user['id'],
+                    )->execute([
+                        ':order_id'       => $orderId,
+                        ':actor_id'       => (int) $user['id'],
                         ':assigned_to_id' => $order['assigned_to'] ? (int) $order['assigned_to'] : null,
-                        ':next_check_at' => $nextCheckFormatted,
-                        ':note' => $note,
+                        ':next_check_at'  => $nextCheckFormatted,
+                        ':note'           => $note,
                     ]);
                     $flashMessage = 'Đã lưu ghi chú xử lý vào lịch sử đơn hàng.';
                     $flashType = 'success';
@@ -173,89 +200,189 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
-        // 3. Cập nhật trạng thái giao hàng (tính đúng hạn/trễ theo NGÀY)
+        // 3. Cập nhật chặng hành trình (chỉ đơn đang giao & đúng người phụ trách hoặc Quản trị)
+        elseif ($action === 'add_tracking_event') {
+            $stageOpts = tracking_stage_options();
+            $stageCode = (string) ($_POST['stage_code'] ?? '');
+            $location = trim((string) ($_POST['location'] ?? ''));
+            $trackingNote = trim((string) ($_POST['tracking_note'] ?? ''));
+
+            if ($isFinalized) {
+                http_response_code(403);
+                $flashMessage = 'Đơn hàng đã hoàn tất hoặc đã hủy, không thể thêm chặng hành trình.';
+                $flashType = 'error';
+            } elseif ($user['role'] === 'staff' && !$isAssignedToMe) {
+                http_response_code(403);
+                $flashMessage = 'Đơn hàng chưa được phân công cho bạn nên không thể cập nhật hành trình.';
+                $flashType = 'error';
+            } elseif (!isset($stageOpts[$stageCode])) {
+                $flashMessage = 'Chặng hành trình không hợp lệ.';
+                $flashType = 'error';
+            } elseif ($location === '') {
+                $flashMessage = 'Vui lòng nhập vị trí kho hoặc bưu cục xử lý.';
+                $flashType = 'error';
+            } else {
+                $stageLabel = $stageOpts[$stageCode];
+                $nowStr = (new DateTimeImmutable('now', new DateTimeZone('Asia/Ho_Chi_Minh')))->format('Y-m-d H:i:s');
+
+                $pdo->beginTransaction();
+                try {
+                    $pdo->prepare(
+                        'INSERT INTO order_tracking_events (order_id, stage_code, stage_label, location, note, created_by, created_at)
+                         VALUES (:oid, :scode, :slabel, :loc, :note, :by, :cat)'
+                    )->execute([
+                        ':oid'    => $orderId,
+                        ':scode'  => $stageCode,
+                        ':slabel' => $stageLabel,
+                        ':loc'    => $location,
+                        ':note'   => $trackingNote !== '' ? $trackingNote : null,
+                        ':by'     => (int) $user['id'],
+                        ':cat'    => $nowStr,
+                    ]);
+
+                    $pdo->prepare('UPDATE orders SET current_stage = :stage WHERE id = :id')
+                        ->execute([':stage' => $stageCode, ':id' => $orderId]);
+
+                    $logText = sprintf('Cập nhật hành trình: %s tại %s.', $stageLabel, $location);
+                    if ($trackingNote !== '') {
+                        $logText .= ' ' . $trackingNote;
+                    }
+                    $pdo->prepare(
+                        'INSERT INTO order_logs (order_id, actor_id, action_type, assigned_to_id, note)
+                         VALUES (:oid, :actor, "note", :assignee, :note)'
+                    )->execute([
+                        ':oid'      => $orderId,
+                        ':actor'    => (int) $user['id'],
+                        ':assignee' => $order['assigned_to'] ? (int) $order['assigned_to'] : null,
+                        ':note'     => $logText,
+                    ]);
+
+                    $pdo->commit();
+                    $flashMessage = 'Đã cập nhật chặng hành trình và đồng bộ sang trang tra cứu khách hàng.';
+                    $flashType = 'success';
+                } catch (Throwable $e) {
+                    $pdo->rollBack();
+                    $flashMessage = 'Lỗi cập nhật hành trình: ' . $e->getMessage();
+                    $flashType = 'error';
+                }
+            }
+        }
+
+        // 4. Cập nhật trạng thái giao hàng (khóa đơn đã chốt, khóa nhân viên không phụ trách, chống spam log)
         elseif ($action === 'update_status') {
             $newStatus = (string) ($_POST['delivery_status'] ?? '');
             $deliveredRaw = trim((string) ($_POST['delivered_at'] ?? ''));
             $statusNote = trim((string) ($_POST['status_note'] ?? ''));
 
-            if (!in_array($newStatus, ['shipping', 'delivered', 'canceled'], true)) {
+            if ($isFinalized) {
+                http_response_code(403);
+                $flashMessage = 'Đơn hàng đã chốt kết quả (Đã giao / Đã hủy), không thể thay đổi ngược trạng thái.';
+                $flashType = 'error';
+            } elseif ($user['role'] === 'staff' && !$isAssignedToMe) {
+                http_response_code(403);
+                $flashMessage = 'Đơn hàng chưa được phân công cho bạn nên không thể thay đổi trạng thái.';
+                $flashType = 'error';
+            } elseif (!in_array($newStatus, ['shipping', 'delivered', 'canceled'], true)) {
                 $flashMessage = 'Trạng thái giao hàng không hợp lệ.';
                 $flashType = 'error';
+            } elseif ($newStatus === $order['delivery_status']) {
+                $flashMessage = 'Vận đơn đang ở trạng thái này rồi, hãy chọn Đã giao hoặc Đã hủy để chốt kết quả.';
+                $flashType = 'error';
             } else {
+                $tz = new DateTimeZone('Asia/Ho_Chi_Minh');
                 $deliveredFormatted = null;
                 $isLate = null;
-                $valid = true;
+                $validStatus = true;
 
                 if ($newStatus === 'delivered') {
                     if ($deliveredRaw === '') {
-                        $deliveredDt = new DateTimeImmutable('now');
-                    } else {
-                        $deliveredDt = parse_datetime_strict(str_replace('T', ' ', $deliveredRaw));
-                    }
-
-                    if ($deliveredDt === null) {
-                        $valid = false;
-                        $flashMessage = 'Ngày giờ giao thực tế không hợp lệ.';
+                        $validStatus = false;
+                        $flashMessage = 'Vui lòng nhập ngày giờ giao hàng thực tế khi chọn Đã giao.';
                         $flashType = 'error';
                     } else {
-                        $purchasedDay = (new DateTimeImmutable((string) $order['purchased_at']))->setTime(0, 0, 0);
-                        $deliveredDay = $deliveredDt->setTime(0, 0, 0);
-                        if ($deliveredDay < $purchasedDay) {
-                            $valid = false;
-                            $flashMessage = 'Ngày giao thực tế không thể sớm hơn ngày đặt hàng (' . $purchasedDay->format('Y-m-d') . ').';
+                        $dtDelivered = parse_datetime_strict(str_replace('T', ' ', $deliveredRaw));
+                        if ($dtDelivered === null) {
+                            $dtDateOnly = parse_date_strict($deliveredRaw);
+                            if ($dtDateOnly !== null) {
+                                $dtDelivered = $dtDateOnly->setTime(12, 0, 0);
+                            }
+                        }
+                        if ($dtDelivered === null) {
+                            $validStatus = false;
+                            $flashMessage = 'Ngày giờ giao thực tế không đúng định dạng.';
                             $flashType = 'error';
                         } else {
-                            $promisedDay = new DateTimeImmutable((string) $order['promised_date']);
-                            $deliveredFormatted = $deliveredDt->format('Y-m-d H:i:s');
-                            // Quy tắc đề 24: so sánh theo NGÀY (<= hạn giao: đúng hạn; > hạn giao: trễ)
-                            $isLate = ($deliveredDay > $promisedDay) ? 1 : 0;
+                            $deliveredFormatted = $dtDelivered->format('Y-m-d H:i:s');
+                            $deliveredDateStr = $dtDelivered->format('Y-m-d');
+                            $promisedDateStr = substr((string) $order['promised_date'], 0, 10);
+                            $isLate = ($deliveredDateStr > $promisedDateStr) ? 1 : 0;
                         }
                     }
                 }
 
-                if ($valid) {
-                    $outcomeText = match (true) {
-                        $newStatus === 'delivered' && $isLate === 0 => 'Đúng hạn (giao ngày ' . substr((string) $deliveredFormatted, 0, 10) . ' <= hạn ' . $order['promised_date'] . ')',
-                        $newStatus === 'delivered' && $isLate === 1 => 'Giao trễ (giao ngày ' . substr((string) $deliveredFormatted, 0, 10) . ' > hạn ' . $order['promised_date'] . ')',
-                        $newStatus === 'canceled' => 'Đã hủy đơn',
-                        default => 'Đang giao hàng',
-                    };
-
-                    $fullNote = 'Cập nhật trạng thái sang [' . delivery_status_label($newStatus) . '] - ' . $outcomeText . '.';
-                    if ($statusNote !== '') {
-                        $fullNote .= ' Ghi chú: ' . $statusNote;
-                    }
+                if ($validStatus) {
+                    $newStage = $newStatus === 'delivered' ? 'delivered' : 'canceled';
 
                     $pdo->beginTransaction();
                     try {
-                        $upd = $pdo->prepare(
+                        $pdo->prepare(
                             'UPDATE orders
                              SET delivery_status = :status,
+                                 current_stage = :stage,
                                  delivered_at = :delivered_at,
                                  is_late = :is_late
                              WHERE id = :id'
-                        );
-                        $upd->execute([
-                            ':status' => $newStatus,
+                        )->execute([
+                            ':status'       => $newStatus,
+                            ':stage'        => $newStage,
                             ':delivered_at' => $deliveredFormatted,
-                            ':is_late' => $isLate,
-                            ':id' => $orderId,
+                            ':is_late'      => $isLate,
+                            ':id'           => $orderId,
                         ]);
 
-                        $logStmt = $pdo->prepare(
+                        $labelText = delivery_status_label($newStatus);
+                        if ($newStatus === 'delivered') {
+                            $labelText .= $isLate === 1 ? ' (Giao trễ)' : ' (Đúng hạn)';
+                        }
+                        $logNote = 'Cập nhật trạng thái: ' . $labelText;
+                        if ($deliveredFormatted !== null) {
+                            $logNote .= ' lúc ' . $deliveredFormatted;
+                        }
+                        if ($statusNote !== '') {
+                            $logNote .= '. ' . $statusNote;
+                        }
+
+                        $pdo->prepare(
                             'INSERT INTO order_logs (order_id, actor_id, action_type, assigned_to_id, note)
-                             VALUES (:order_id, :actor_id, "status_change", :assigned_to_id, :note)'
-                        );
-                        $logStmt->execute([
-                            ':order_id' => $orderId,
-                            ':actor_id' => (int) $user['id'],
-                            ':assigned_to_id' => $order['assigned_to'] ? (int) $order['assigned_to'] : null,
-                            ':note' => $fullNote,
+                             VALUES (:oid, :actor, "status_change", :assignee, :note)'
+                        )->execute([
+                            ':oid'      => $orderId,
+                            ':actor'    => (int) $user['id'],
+                            ':assignee' => $order['assigned_to'] ? (int) $order['assigned_to'] : null,
+                            ':note'     => $logNote,
+                        ]);
+
+                        $evTime = $deliveredFormatted ?? (new DateTimeImmutable('now', $tz))->format('Y-m-d H:i:s');
+                        $evLabel = $newStatus === 'delivered' ? 'Giao hàng thành công' : 'Đơn hàng đã hủy';
+                        $evLoc = $newStatus === 'delivered'
+                            ? ((string) ($order['receiver_address'] ?: 'Địa chỉ người nhận'))
+                            : 'Trung tâm điều phối vận tải';
+
+                        $pdo->prepare(
+                            'INSERT INTO order_tracking_events (order_id, stage_code, stage_label, location, note, created_by, created_at)
+                             VALUES (:oid, :scode, :slabel, :loc, :note, :by, :cat)'
+                        )->execute([
+                            ':oid'    => $orderId,
+                            ':scode'  => $newStatus,
+                            ':slabel' => $evLabel,
+                            ':loc'    => $evLoc,
+                            ':note'   => $statusNote !== '' ? $statusNote : null,
+                            ':by'     => (int) $user['id'],
+                            ':cat'    => $evTime,
                         ]);
 
                         $pdo->commit();
-                        $flashMessage = 'Đã cập nhật trạng thái đơn: ' . $outcomeText . '.';
+                        $flashMessage = 'Đã cập nhật trạng thái đơn hàng: ' . $labelText . '.';
                         $flashType = 'success';
                     } catch (Throwable $e) {
                         $pdo->rollBack();
@@ -266,29 +393,70 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
-        // 4. Chấm lại điểm nguy cơ ML
+        // 5. Chấm lại điểm nguy cơ ML
         elseif ($action === 'retry_score') {
             $res = score_single_order($orderId, (int) $user['id'], true);
             if ($res['ok']) {
-                $flashMessage = 'Đã chấm lại điểm nguy cơ thành công.';
+                $th = get_ml_thresholds();
+                $pdo->prepare(
+                    "UPDATE orders
+                     SET risk_level = CASE
+                         WHEN risk_score >= :h THEN 'high'
+                         WHEN risk_score >= :m THEN 'medium'
+                         ELSE 'low'
+                     END
+                     WHERE id = :id AND risk_score IS NOT NULL"
+                )->execute([':h' => $th['high'], ':m' => $th['medium'], ':id' => $orderId]);
+                $flashMessage = 'Đã chấm lại điểm nguy cơ thành công (không tạo đơn trùng).';
                 $flashType = 'success';
             } else {
-                $flashMessage = 'Chấm lại thất bại: ' . (string) $res['error'];
+                $flashMessage = 'Chấm lại điểm thất bại: ' . (string) $res['error'];
                 $flashType = 'error';
             }
         }
 
-        // Nạp lại thông tin mới nhất sau POST
         $order = fetch_order_by_id($pdo, $orderId) ?: $order;
     }
 }
 
-$itemsStmt = $pdo->prepare('SELECT * FROM order_items WHERE order_id = :id ORDER BY item_seq ASC, id ASC');
+$mlStatus = ml_health();
+$thresholds = get_ml_thresholds();
+$overdueInfo = compute_overdue_info($order);
+
+$isFinalized = in_array((string) $order['delivery_status'], ['delivered', 'canceled'], true);
+$isAssignedToMe = ((int) ($order['assigned_to'] ?? 0) === (int) $user['id']);
+$canOperateOrder = !$isFinalized && ($user['role'] === 'leader' || $isAssignedToMe);
+
+$assignableUsers = $pdo->query(
+    "SELECT id, full_name, role FROM users WHERE role IN ('leader', 'staff') AND is_active = 1 ORDER BY FIELD(role, 'staff', 'leader'), full_name ASC"
+)->fetchAll();
+
+$itemsStmt = $pdo->prepare('SELECT * FROM order_items WHERE order_id = :id ORDER BY item_seq ASC');
 $itemsStmt->execute([':id' => $orderId]);
 $items = $itemsStmt->fetchAll();
 
+$eventsStmt = $pdo->prepare(
+    'SELECT e.*, u.full_name AS actor_name
+     FROM order_tracking_events e
+     LEFT JOIN users u ON u.id = e.created_by
+     WHERE e.order_id = :id
+     ORDER BY e.created_at DESC, e.id DESC'
+);
+$eventsStmt->execute([':id' => $orderId]);
+$trackingEvents = $eventsStmt->fetchAll();
+
+$ticketsStmt = $pdo->prepare(
+    'SELECT t.*, c.full_name AS customer_name
+     FROM support_tickets t
+     JOIN users c ON c.id = t.customer_id
+     WHERE t.order_id = :id
+     ORDER BY t.created_at DESC'
+);
+$ticketsStmt->execute([':id' => $orderId]);
+$relatedTickets = $ticketsStmt->fetchAll();
+
 $logsStmt = $pdo->prepare(
-    'SELECT l.*, actor.full_name AS actor_name, actor.role AS actor_role, assignee.full_name AS assigned_name
+    'SELECT l.*, actor.full_name AS actor_name, assignee.full_name AS assigned_name
      FROM order_logs l
      JOIN users actor ON actor.id = l.actor_id
      LEFT JOIN users assignee ON assignee.id = l.assigned_to_id
@@ -298,321 +466,497 @@ $logsStmt = $pdo->prepare(
 $logsStmt->execute([':id' => $orderId]);
 $logs = $logsStmt->fetchAll();
 
-$allUsers = $pdo->query(
-    'SELECT id, full_name, role FROM users WHERE is_active = 1 ORDER BY role ASC, full_name ASC'
-)->fetchAll();
-
-$mlStatus = ml_health();
-$overdue = compute_overdue_info($order);
-$scorePct = $order['risk_score'] !== null ? min(100, max(0, ((float) $order['risk_score']) * 100)) : 0;
-$barWidth = max(6, min(100, $scorePct * 3));
-
-$defaultDeliveredValue = $order['delivered_at']
+$deliveredInputVal = !empty($order['delivered_at'])
     ? str_replace(' ', 'T', substr((string) $order['delivered_at'], 0, 16))
-    : date('Y-m-d\TH:i');
+    : (new DateTimeImmutable('now', new DateTimeZone('Asia/Ho_Chi_Minh')))->format('Y-m-d\TH:i');
 
-function log_action_badge(string $type): array
-{
-    return match ($type) {
-        'assign' => ['Phân công', 'badge-info'],
-        'status_change' => ['Trạng thái giao', 'badge-medium'],
-        'retry_score' => ['Chấm lại ML', 'badge-low'],
-        default => ['Ghi chú', 'badge-neutral'],
-    };
-}
-
-$activeNav = str_starts_with($returnTo, '/orders.php') ? 'orders' : 'watchlist';
-render_header('Chi tiết đơn ' . $order['order_code'], $activeNav, $mlStatus);
+render_header('Chi tiết vận đơn ' . $order['order_code'], 'orders', $mlStatus);
 ?>
-<div class="page-header">
+<style>
+  .od-head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+  .od-head h1 { margin: 0 0 4px; font-size: 21px; font-weight: 700; color: #111827; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .od-head p { margin: 0; font-size: 13px; color: #6b7280; }
+  .od-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .od-btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 13px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; border: 1px solid #d1d5db; background: #fff; color: #1f2937; transition: background 0.15s ease; }
+  .od-btn:hover { background: #f9fafb; }
+  .od-btn-primary { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+  .od-btn-primary:hover { background: #1e40af; }
+
+  .od-layout { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 1024px) { .od-layout { grid-template-columns: minmax(0, 1fr); } }
+  .od-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .od-panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 18px 20px; min-width: 0; }
+  .od-panel h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: #111827; padding-bottom: 10px; border-bottom: 1px solid #f3f4f6; display: flex; justify-content: space-between; align-items: center; }
+
+  .od-meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; font-size: 13px; }
+  @media (max-width: 640px) { .od-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .od-meta-grid label { display: block; font-size: 11.5px; color: #6b7280; margin-bottom: 2px; }
+  .od-meta-grid strong { color: #111827; }
+
+  .od-tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; }
+  .od-tag-red { background: #fef2f2; color: #b91c1c; }
+  .od-tag-amber { background: #fffbeb; color: #b45309; }
+  .od-tag-green { background: #f0fdf4; color: #15803d; }
+  .od-tag-blue { background: #eff6ff; color: #1d4ed8; }
+  .od-tag-gray { background: #f3f4f6; color: #374151; }
+
+  .od-tbl { width: 100%; min-width: 0 !important; border-collapse: collapse; font-size: 13px; }
+  .od-tbl th { text-align: left; padding: 8px; background: #f9fafb; border-bottom: 1px solid #e5e7eb; color: #6b7280; font-size: 11.5px; text-transform: uppercase; }
+  .od-tbl td { padding: 9px 8px; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
+  .od-tbl tr:last-child td { border-bottom: none; }
+
+  .od-field { margin-bottom: 12px; }
+  .od-field label { display: block; font-size: 12.5px; font-weight: 600; color: #374151; margin-bottom: 4px; }
+  .od-input, .od-select { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; font-family: inherit; box-sizing: border-box; background: #fff; color: #111827; }
+  .od-notice { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; border: 1px solid; }
+  .od-lock-box { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; color: #4b5563; background: #f9fafb; border: 1px solid #e5e7eb; padding: 12px 14px; border-radius: 6px; line-height: 1.5; }
+  .od-lock-box .material-symbols-outlined { font-size: 19px; color: #6b7280; margin-top: 1px; }
+
+  .od-timeline { list-style: none; margin: 0 0 16px; padding: 0; border-left: 2px solid #e5e7eb; margin-left: 6px; }
+  .od-timeline li { position: relative; padding: 0 0 12px 18px; font-size: 13px; }
+  .od-timeline li:last-child { padding-bottom: 0; }
+  .od-timeline li::before { content: ''; position: absolute; left: -6px; top: 4px; width: 10px; height: 10px; border-radius: 50%; background: #cbd5e1; }
+  .od-timeline li:first-child::before { background: #1d4ed8; }
+</style>
+
+<div class="od-head">
   <div>
-    <h1 class="page-title">Đơn hàng <?= e($order['order_code']) ?></h1>
-    <p class="page-subtitle">
-      Quản lý phân công, ghi chú theo dõi và cập nhật kết quả giao hàng thực tế.
-    </p>
+    <h1>
+      <span>Vận đơn <?= e($order['order_code']) ?></span>
+      <?php
+        $dBadge = match ($order['delivery_status']) {
+            'delivered' => ['Đã giao', 'od-tag-green'],
+            'canceled'  => ['Đã hủy', 'od-tag-gray'],
+            default     => ['Đang giao', 'od-tag-blue'],
+        };
+      ?>
+      <span class="od-tag <?= $dBadge[1] ?>"><?= e($dBadge[0]) ?></span>
+      <?php if ($order['delivery_status'] === 'delivered' && $order['is_late'] !== null): ?>
+        <span class="od-tag <?= (int) $order['is_late'] === 1 ? 'od-tag-red' : 'od-tag-green' ?>">
+          <?= (int) $order['is_late'] === 1 ? 'Thực tế: Giao trễ' : 'Thực tế: Đúng hạn' ?>
+        </span>
+      <?php elseif ($order['delivery_status'] === 'shipping'): ?>
+        <span class="od-tag <?= $overdueInfo['is_overdue'] ? 'od-tag-red' : 'od-tag-gray' ?>"><?= e($overdueInfo['label']) ?></span>
+      <?php endif; ?>
+    </h1>
+    <p><?= e(detail_service_label($order['service_type'] ?? null)) ?> · Tạo lúc <?= e($order['purchased_at']) ?> · Hạn giao <?= e($order['promised_date']) ?> (<?= (int) $order['promised_days'] ?> ngày)</p>
   </div>
-  <a class="btn btn-secondary" href="<?= e($returnTo) ?>">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <line x1="19" y1="12" x2="5" y2="12"/>
-      <polyline points="12 19 5 12 12 5"/>
-    </svg>
-    <span>Quay lại danh sách</span>
-  </a>
+
+  <div class="od-actions">
+    <a href="<?= e($returnTo) ?>" class="od-btn">
+      <span class="material-symbols-outlined">arrow_back</span>
+      <span>Quay lại danh sách</span>
+    </a>
+    <a href="/print_bill.php?code=<?= urlencode((string) $order['order_code']) ?>" target="_blank" class="od-btn">
+      <span class="material-symbols-outlined">print</span>
+      <span>In phiếu gửi</span>
+    </a>
+    <a href="/portal.php?codes=<?= urlencode((string) $order['order_code']) ?>" target="_blank" class="od-btn">
+      <span class="material-symbols-outlined">open_in_new</span>
+      <span>Trang tra cứu</span>
+    </a>
+  </div>
 </div>
 
 <?php if ($flashMessage !== ''): ?>
-  <div class="alert alert-<?= e($flashType) ?>" role="status"><?= e($flashMessage) ?></div>
+  <div class="od-notice" style="<?= $flashType === 'success' ? 'background:#f0fdf4; border-color:#bbf7d0; color:#166534;' : 'background:#fef2f2; border-color:#fecaca; color:#991b1b;' ?>">
+    <?= e($flashMessage) ?>
+  </div>
 <?php endif; ?>
 
-<div class="detail-grid">
-  <div>
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Thông tin đơn hàng &amp; dự báo nguy cơ</h2>
-        <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">
-          <span class="badge badge-info"><?= e(delivery_status_label((string) $order['delivery_status'])) ?></span>
-          <?php if ($order['delivery_status'] === 'shipping'): ?>
-            <span class="badge <?= $overdue['is_overdue'] ? 'badge-overdue' : 'badge-neutral' ?>">
-              <?= e($overdue['label']) ?>
-            </span>
-          <?php elseif ($order['delivery_status'] === 'delivered'): ?>
-            <?php if ((int) $order['is_late'] === 1): ?>
-              <span class="badge badge-danger">Thực tế: Giao trễ</span>
-            <?php else: ?>
-              <span class="badge badge-success">Thực tế: Đúng hạn</span>
-            <?php endif; ?>
-          <?php else: ?>
-            <span class="badge badge-neutral">Đơn đã hủy</span>
+<div class="od-layout">
+  <div class="od-col">
+    <section class="od-panel">
+      <h2>
+        <span>Thông tin vận đơn &amp; Đánh giá ML</span>
+        <form method="post" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+          <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
+          <input type="hidden" name="action" value="retry_score">
+          <button type="submit" class="od-btn" style="padding:5px 10px; font-size:12px;">
+            <span class="material-symbols-outlined" style="font-size:16px;">refresh</span>
+            <span>Chấm lại ML</span>
+          </button>
+        </form>
+      </h2>
+
+      <div class="od-meta-grid" style="margin-bottom:14px; padding-bottom:14px; border-bottom:1px solid #f3f4f6;">
+        <div>
+          <label>Người gửi (Shop)</label>
+          <strong><?= e($order['sender_name'] ?: 'Nhập lô doanh nghiệp') ?></strong>
+          <?php if (!empty($order['sender_phone'])): ?>
+            <div style="font-size:12px; color:#6b7280;"><?= e($order['sender_phone']) ?></div>
+          <?php endif; ?>
+          <?php if (!empty($order['sender_address'])): ?>
+            <div style="font-size:12px; color:#4b5563; margin-top:2px;"><?= e($order['sender_address']) ?></div>
           <?php endif; ?>
         </div>
+        <div>
+          <label>Người nhận</label>
+          <strong><?= e($order['receiver_name'] ?: '—') ?></strong>
+          <?php if (!empty($order['receiver_phone'])): ?>
+            <div style="font-size:12px; color:#6b7280;"><?= e($order['receiver_phone']) ?></div>
+          <?php endif; ?>
+        </div>
+        <div>
+          <label>Phụ trách hiện tại</label>
+          <strong><?= e($order['assignee_name'] ?: 'Chưa phân công') ?></strong>
+        </div>
+        <div style="grid-column: span 3;">
+          <label>Địa chỉ giao hàng</label>
+          <strong><?= e($order['receiver_address'] ?: 'Chưa cập nhật địa chỉ chi tiết') ?></strong>
+        </div>
       </div>
 
-      <div class="info-grid">
+      <div class="od-meta-grid">
         <div>
-          <div class="info-item-label">Thời điểm đặt hàng</div>
-          <div class="info-item-value num"><?= e($order['purchased_at']) ?></div>
+          <label>Giá trị / Cước vận chuyển</label>
+          <strong><?= number_format((float) $order['total_price'], 0, ',', '.') ?> / <?= number_format((float) $order['total_freight'], 0, ',', '.') ?></strong>
         </div>
         <div>
-          <div class="info-item-label">Ngày hẹn giao (Cam kết)</div>
-          <div class="info-item-value num"><?= e($order['promised_date']) ?> (<?= (int) $order['promised_days'] ?> ngày)</div>
-        </div>
-        <div>
-          <div class="info-item-label">Tổng giá trị / Phí ship</div>
-          <div class="info-item-value num">
-            <?= number_format((float) $order['total_price'], 2) ?> · Ship: <?= number_format((float) $order['total_freight'], 2) ?>
-          </div>
-        </div>
-        <div>
-          <div class="info-item-label">Người phụ trách hiện tại</div>
-          <div class="info-item-value">
-            <?= $order['assignee_name'] ? e($order['assignee_name']) : '<span class="text-muted">Chưa phân công</span>' ?>
-          </div>
-        </div>
-        <div>
-          <div class="info-item-label">Thời điểm giao thực tế</div>
-          <div class="info-item-value num">
-            <?= $order['delivered_at'] ? e($order['delivered_at']) : '<span class="text-muted">Chưa giao</span>' ?>
-          </div>
-        </div>
-        <div>
-          <div class="info-item-label">Đánh giá nguy cơ (ML)</div>
-          <div class="info-item-value">
-            <?php if ($order['scoring_status'] === 'scored' && $order['risk_score'] !== null): ?>
-              <span class="badge badge-<?= e($order['risk_level'] ?? 'low') ?> num">
-                <?= e(risk_level_label($order['risk_level'])) ?> · <?= number_format($scorePct, 1) ?>%
-              </span>
-              <div class="risk-meter" aria-hidden="true">
-                <div class="risk-meter-fill <?= e($order['risk_level'] ?? 'low') ?>" style="width:<?= number_format($barWidth, 1) ?>%;"></div>
-              </div>
-              <?php if (!empty($order['risk_reasons'])): ?>
-                <div class="text-muted" style="margin-top:0.3rem;"><?= e($order['risk_reasons']) ?></div>
-              <?php endif; ?>
-            <?php else: ?>
-              <span class="badge badge-failed">Chưa chấm điểm</span>
-              <?php if (!empty($order['scoring_error'])): ?>
-                <div class="text-muted" style="color:#92400e;margin-top:0.25rem;"><?= e($order['scoring_error']) ?></div>
-              <?php endif; ?>
-              <?php if ($order['delivery_status'] === 'shipping'): ?>
-                <form method="post" action="/order_detail.php?id=<?= $orderId ?>&return_to=<?= urlencode($returnTo) ?>" style="margin-top:0.45rem;">
-                  <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-                  <input type="hidden" name="action" value="retry_score">
-                  <button class="btn btn-warning btn-sm" type="submit">Thử chấm lại điểm ML</button>
-                </form>
-              <?php endif; ?>
+          <label>Điểm nguy cơ giao trễ (ML)</label>
+          <?php if ($order['risk_score'] !== null && $order['scoring_status'] === 'scored'):
+            $rClass = match ($order['risk_level']) {
+                'high'   => 'od-tag-red',
+                'medium' => 'od-tag-amber',
+                default  => 'od-tag-green',
+            };
+            $rel = format_relative_risk((float) $order['risk_score'], $thresholds['baseline']);
+          ?>
+            <span class="od-tag <?= $rClass ?>"><?= e(risk_level_label($order['risk_level'])) ?> · <?= number_format((float) $order['risk_score'] * 100, 2) ?>%</span>
+            <?php if ($rel !== ''): ?>
+              <div style="font-size:12px; color:#6b7280; margin-top:2px;"><?= e($rel) ?> (TB Olist <?= number_format($thresholds['baseline'] * 100, 2) ?>%)</div>
             <?php endif; ?>
-          </div>
+          <?php else: ?>
+            <span class="od-tag od-tag-gray">Chưa chấm điểm</span>
+          <?php endif; ?>
+        </div>
+        <div>
+          <label>Yếu tố tác động chính</label>
+          <span style="font-size:12.5px; color:#374151;"><?= e($order['risk_reasons'] ?: 'Chưa có thông tin') ?></span>
         </div>
       </div>
     </section>
 
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Chi tiết mặt hàng (<span class="num"><?= count($items) ?></span>)</h2>
-      </div>
-      <div class="table-wrap">
-        <table style="min-width:480px;">
-          <thead>
-            <tr>
-              <th>STT</th>
-              <th>Mã sản phẩm</th>
-              <th>Đơn giá</th>
-              <th>Phí vận chuyển</th>
-            </tr>
-          </thead>
-          <tbody>
-            <?php foreach ($items as $item): ?>
-              <tr class="num">
-                <td><?= (int) $item['item_seq'] ?></td>
-                <td><strong><?= e($item['product_code']) ?></strong></td>
-                <td><?= number_format((float) $item['price'], 2) ?></td>
-                <td><?= number_format((float) $item['freight_value'], 2) ?></td>
-              </tr>
-            <?php endforeach; ?>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <section class="od-panel">
+      <h2>
+        <span>Hành trình vận chuyển (Hiển thị phía khách hàng)</span>
+        <span style="font-size:12px; font-weight:500; color:#6b7280;"><?= count($trackingEvents) ?> chặng</span>
+      </h2>
 
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Lịch sử phân công &amp; xử lý (<span class="num"><?= count($logs) ?></span>)</h2>
-        <span class="text-muted">Mọi thay đổi đều được lưu giữ, không ghi đè</span>
-      </div>
-
-      <?php if (empty($logs)): ?>
-        <div class="empty-state" style="padding:1.5rem 1rem;">
-          <strong>Chưa có lịch sử xử lý</strong>
-          Các lần phân công, ghi chú theo dõi và cập nhật trạng thái giao sẽ hiển thị tại đây.
-        </div>
+      <?php if (empty($trackingEvents)): ?>
+        <p style="font-size:13px; color:#6b7280; margin:0 0 14px;">Chưa có chặng hành trình chi tiết nào được ghi nhận.</p>
       <?php else: ?>
-        <ul class="timeline">
-          <?php foreach ($logs as $log): ?>
-            <?php [$badgeLabel, $badgeClass] = log_action_badge((string) $log['action_type']); ?>
-            <li class="timeline-item">
-              <div class="timeline-head">
-                <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
-                  <span class="badge <?= e($badgeClass) ?>"><?= e($badgeLabel) ?></span>
-                  <strong><?= e($log['actor_name']) ?></strong>
-                  <span class="text-muted">(<?= $log['actor_role'] === 'leader' ? 'Trưởng nhóm' : 'Nhân viên' ?>)</span>
-                </div>
-                <span class="text-muted num"><?= e($log['created_at']) ?></span>
-              </div>
-              <?php if (!empty($log['assigned_name']) && $log['action_type'] === 'assign'): ?>
-                <div class="text-muted" style="margin-bottom:0.2rem;">
-                  Người được giao: <strong style="color:var(--text);"><?= e($log['assigned_name']) ?></strong>
-                </div>
-              <?php endif; ?>
-              <?php if (!empty($log['next_check_at'])): ?>
-                <div class="text-muted num" style="margin-bottom:0.2rem;">
-                  Hẹn kiểm tra tiếp theo: <strong style="color:var(--primary);"><?= e($log['next_check_at']) ?></strong>
-                </div>
-              <?php endif; ?>
-              <p class="timeline-note"><?= e($log['note']) ?></p>
+        <ul class="od-timeline">
+          <?php foreach ($trackingEvents as $ev): ?>
+            <li>
+              <div style="font-size:12px; color:#6b7280;"><?= e($ev['created_at']) ?><?= $ev['actor_name'] ? ' · ' . e($ev['actor_name']) : '' ?></div>
+              <div style="font-weight:600; color:#111827;"><?= e($ev['stage_label']) ?></div>
+              <div style="font-size:12.5px; color:#4b5563;"><?= e($ev['location']) ?><?= $ev['note'] ? ' — ' . e($ev['note']) : '' ?></div>
             </li>
           <?php endforeach; ?>
         </ul>
       <?php endif; ?>
+
+      <?php if ($canOperateOrder):
+        $stageFlow = ['created' => 'picked_up', 'picked_up' => 'in_hub', 'in_hub' => 'in_transit', 'in_transit' => 'out_for_delivery', 'out_for_delivery' => 'out_for_delivery'];
+        $suggestedStage = $stageFlow[(string) ($order['current_stage'] ?? 'created')] ?? 'in_hub';
+        $groupedBranches = ['Miền Bắc' => [], 'Miền Trung' => [], 'Miền Nam' => []];
+        foreach (get_company_branches() as $br) {
+            $groupedBranches[$br['region_label']][] = $br['name'];
+        }
+        $localDeliveryHub = !empty($order['receiver_province'])
+            ? ('Bưu cục phát khu vực ' . $order['receiver_province'])
+            : 'Bưu cục phát gần người nhận';
+      ?>
+        <form method="post" style="padding-top:14px; border-top:1px solid #f3f4f6;">
+          <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+          <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
+          <input type="hidden" name="action" value="add_tracking_event">
+
+          <div style="font-size:13px; font-weight:600; color:#111827; margin-bottom:10px;">Cập nhật chặng hành trình mới</div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:10px;">
+            <div>
+              <label style="display:block; font-size:12px; font-weight:600; color:#374151; margin-bottom:4px;">Chặng xử lý kế tiếp</label>
+              <select name="stage_code" class="od-select">
+                <?php foreach (tracking_stage_options() as $sCode => $sLabel): ?>
+                  <option value="<?= e($sCode) ?>" <?= $suggestedStage === $sCode ? 'selected' : '' ?>><?= e($sLabel) ?></option>
+                <?php endforeach; ?>
+              </select>
+            </div>
+            <div>
+              <label style="display:block; font-size:12px; font-weight:600; color:#374151; margin-bottom:4px;">Kho / Bưu cục xử lý</label>
+              <select name="location" class="od-select" required>
+                <option value="">-- Chọn kho / bưu cục --</option>
+                <optgroup label="Gợi ý theo địa chỉ nhận">
+                  <option value="<?= e($localDeliveryHub) ?>"><?= e($localDeliveryHub) ?></option>
+                </optgroup>
+                <?php foreach ($groupedBranches as $regName => $brNames): ?>
+                  <optgroup label="<?= e($regName) ?>">
+                    <?php foreach ($brNames as $bn): ?>
+                      <option value="<?= e($bn) ?>"><?= e($bn) ?></option>
+                    <?php endforeach; ?>
+                  </optgroup>
+                <?php endforeach; ?>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+            <button type="button" class="od-btn" style="padding:3px 9px; font-size:11.5px; font-weight:500;" onclick="setTrackNote('Đã bàn giao kiện hàng về bưu cục gửi')">Đã nhận về bưu cục</button>
+            <button type="button" class="od-btn" style="padding:3px 9px; font-size:11.5px; font-weight:500;" onclick="setTrackNote('Đang đóng bao xuất kho trung chuyển liên tỉnh')">Xuất kho liên tỉnh</button>
+            <button type="button" class="od-btn" style="padding:3px 9px; font-size:11.5px; font-weight:500;" onclick="setTrackNote('Bưu tá đang liên hệ người nhận để giao kiện')">Đang gọi giao khách</button>
+            <button type="button" class="od-btn" style="padding:3px 9px; font-size:11.5px; font-weight:500;" onclick="setTrackNote('Khách hẹn phát lại vào ca giao tiếp theo')">Khách hẹn phát lại</button>
+          </div>
+
+          <div style="display:flex; gap:8px;">
+            <input type="text" id="trackingNoteInput" name="tracking_note" class="od-input" placeholder="Chọn mẫu bên trên hoặc nhập ghi chú ngắn (tùy chọn)..." style="flex:1;">
+            <button type="submit" class="od-btn od-btn-primary">
+              <span class="material-symbols-outlined" style="font-size:16px;">add_location_alt</span>
+              <span>Lưu chặng</span>
+            </button>
+          </div>
+        </form>
+        <script>
+          function setTrackNote(txt) {
+            var el = document.getElementById('trackingNoteInput');
+            if (el) { el.value = txt; el.focus(); }
+          }
+        </script>
+      <?php elseif ($isFinalized): ?>
+        <div class="od-lock-box">
+          <span class="material-symbols-outlined">lock</span>
+          <span>Vận đơn đã hoàn tất hành trình, không thể ghi thêm chặng mới.</span>
+        </div>
+      <?php else: ?>
+        <div class="od-lock-box">
+          <span class="material-symbols-outlined">lock</span>
+          <span>Đơn hàng chưa được phân công cho bạn — chỉ nhân viên phụ trách hoặc Quản trị viên mới được cập nhật hành trình.</span>
+        </div>
+      <?php endif; ?>
+    </section>
+
+    <section class="od-panel">
+      <h2>Chi tiết mặt hàng / kiện hàng (<?= count($items) ?>)</h2>
+      <table class="od-tbl">
+        <thead>
+          <tr>
+            <th>STT</th>
+            <th>Mã sản phẩm / Kiện</th>
+            <th style="text-align:right;">Giá trị</th>
+            <th style="text-align:right;">Phí vận chuyển</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php foreach ($items as $it): ?>
+            <tr>
+              <td><?= (int) $it['item_seq'] ?></td>
+              <td><strong><?= e($it['product_code']) ?></strong></td>
+              <td style="text-align:right;"><?= number_format((float) $it['price'], 0, ',', '.') ?></td>
+              <td style="text-align:right;"><?= number_format((float) $it['freight_value'], 0, ',', '.') ?></td>
+            </tr>
+          <?php endforeach; ?>
+        </tbody>
+      </table>
+    </section>
+
+    <?php if (!empty($relatedTickets)): ?>
+      <section class="od-panel">
+        <h2>
+          <span>Yêu cầu hỗ trợ từ khách hàng (<?= count($relatedTickets) ?>)</span>
+          <a href="/tickets.php" style="font-size:12.5px; color:#1d4ed8; font-weight:500;">Mở hộp thư hỗ trợ</a>
+        </h2>
+        <table class="od-tbl">
+          <thead>
+            <tr>
+              <th>Tiêu đề</th>
+              <th>Nội dung</th>
+              <th>Trạng thái</th>
+            </tr>
+          </thead>
+          <tbody>
+            <?php foreach ($relatedTickets as $t): ?>
+              <tr>
+                <td><strong><?= e($t['subject']) ?></strong><div style="font-size:11.5px; color:#6b7280;"><?= e($t['customer_name']) ?></div></td>
+                <td><?= e($t['message']) ?></td>
+                <td><span class="od-tag <?= $t['status'] === 'resolved' ? 'od-tag-green' : ($t['status'] === 'in_progress' ? 'od-tag-amber' : 'od-tag-red') ?>"><?= e($t['status']) ?></span></td>
+              </tr>
+            <?php endforeach; ?>
+          </tbody>
+        </table>
+      </section>
+    <?php endif; ?>
+
+    <section class="od-panel">
+      <h2>Lịch sử phân công &amp; xử lý nội bộ (<?= count($logs) ?>)</h2>
+      <table class="od-tbl">
+        <thead>
+          <tr>
+            <th>Thời điểm</th>
+            <th>Loại</th>
+            <th>Người thực hiện</th>
+            <th>Nội dung &amp; Lịch hẹn</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php if (empty($logs)): ?>
+            <tr><td colspan="4" style="text-align:center; color:#6b7280; padding:16px;">Chưa có lịch sử xử lý nội bộ.</td></tr>
+          <?php else: ?>
+            <?php foreach ($logs as $l):
+              $typeLabel = match ($l['action_type']) {
+                  'assign'        => 'Phân công',
+                  'status_change' => 'Trạng thái',
+                  'retry_score'   => 'Chấm lại ML',
+                  default         => 'Ghi chú',
+              };
+            ?>
+              <tr>
+                <td style="white-space:nowrap; font-size:12px; color:#6b7280;"><?= e($l['created_at']) ?></td>
+                <td><span class="od-tag od-tag-gray"><?= e($typeLabel) ?></span></td>
+                <td><?= e($l['actor_name']) ?></td>
+                <td>
+                  <div><?= e($l['note']) ?></div>
+                  <?php if (!empty($l['assigned_name']) && $l['action_type'] === 'assign'): ?>
+                    <div style="font-size:12px; color:#1d4ed8;">Phụ trách: <?= e($l['assigned_name']) ?></div>
+                  <?php endif; ?>
+                  <?php if (!empty($l['next_check_at'])): ?>
+                    <div style="font-size:12px; color:#6b7280;">Hẹn kiểm tra tiếp: <?= e($l['next_check_at']) ?></div>
+                  <?php endif; ?>
+                </td>
+              </tr>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </tbody>
+      </table>
     </section>
   </div>
 
-  <div>
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Cập nhật trạng thái giao hàng</h2>
-      </div>
-      <form method="post" action="/order_detail.php?id=<?= $orderId ?>&return_to=<?= urlencode($returnTo) ?>">
-        <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-        <input type="hidden" name="action" value="update_status">
-        <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
-
-        <div class="form-group">
-          <label for="delivery_status">Trạng thái mới</label>
-          <select id="delivery_status" name="delivery_status" onchange="toggleDeliveredField()">
-            <option value="shipping" <?= $order['delivery_status'] === 'shipping' ? 'selected' : '' ?>>Đang giao</option>
-            <option value="delivered" <?= $order['delivery_status'] === 'delivered' ? 'selected' : '' ?>>Đã giao</option>
-            <option value="canceled" <?= $order['delivery_status'] === 'canceled' ? 'selected' : '' ?>>Đã hủy</option>
-          </select>
-        </div>
-
-        <div class="form-group" id="deliveredAtGroup">
-          <label for="delivered_at">Thời điểm giao thực tế</label>
-          <input id="delivered_at" name="delivered_at" type="datetime-local" value="<?= e($defaultDeliveredValue) ?>">
-          <div class="text-muted" style="margin-top:0.25rem;">
-            Hạn giao: <strong class="num"><?= e($order['promised_date']) ?></strong>. Giao cùng ngày hạn vẫn tính Đúng hạn; qua ngày hôm sau tính Giao trễ.
+  <div class="od-col">
+    <section class="od-panel">
+      <h2>Phân công người xử lý</h2>
+      <?php if ($isFinalized): ?>
+        <div class="od-lock-box">
+          <span class="material-symbols-outlined">lock</span>
+          <div>
+            <div>Phụ trách: <strong><?= e($order['assignee_name'] ?: 'Chưa phân công') ?></strong></div>
+            <div style="font-size:12px; color:#6b7280; margin-top:2px;">Đơn hàng đã chốt kết quả, không cần phân công thêm.</div>
           </div>
         </div>
-
-        <div class="form-group">
-          <label for="status_note">Ghi chú cập nhật (tùy chọn)</label>
-          <input id="status_note" name="status_note" type="text" placeholder="Ví dụ: Khách đã ký nhận / Khách yêu cầu hủy...">
-        </div>
-
-        <button class="btn" type="submit" style="width:100%;">Lưu trạng thái giao hàng</button>
-      </form>
-    </section>
-
-    <?php if ($user['role'] === 'leader'): ?>
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">Phân công người xử lý</h2>
-          <span class="badge badge-info">Quyền Trưởng nhóm</span>
-        </div>
-        <form method="post" action="/order_detail.php?id=<?= $orderId ?>&return_to=<?= urlencode($returnTo) ?>">
+      <?php elseif ($user['role'] === 'leader'): ?>
+        <form method="post">
           <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-          <input type="hidden" name="action" value="assign">
           <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
+          <input type="hidden" name="action" value="assign">
 
-          <div class="form-group">
-            <label for="assigned_to">Chọn người phụ trách</label>
-            <select id="assigned_to" name="assigned_to" required>
+          <div class="od-field">
+            <label for="assigned_to">Người phụ trách</label>
+            <select id="assigned_to" name="assigned_to" class="od-select" required>
               <option value="">-- Chọn nhân sự --</option>
-              <?php foreach ($allUsers as $u): ?>
-                <option value="<?= (int) $u['id'] ?>" <?= (int) ($order['assigned_to'] ?? 0) === (int) $u['id'] ? 'selected' : '' ?>>
-                  <?= e($u['full_name']) ?> (<?= $u['role'] === 'leader' ? 'Trưởng nhóm' : 'Nhân viên' ?>)
+              <?php foreach ($assignableUsers as $au): ?>
+                <option value="<?= (int) $au['id'] ?>" <?= (int) $order['assigned_to'] === (int) $au['id'] ? 'selected' : '' ?>>
+                  <?= e($au['full_name']) ?> (<?= $au['role'] === 'leader' ? 'Quản trị' : 'Nhân viên' ?>)
                 </option>
               <?php endforeach; ?>
             </select>
           </div>
-
-          <div class="form-group">
-            <label for="assign_next_check">Hẹn kiểm tra tiếp theo (tùy chọn)</label>
-            <input id="assign_next_check" name="next_check_at" type="datetime-local">
+          <div class="od-field">
+            <label for="assign_next_check">Lịch hẹn kiểm tra tiếp theo (tùy chọn)</label>
+            <input id="assign_next_check" type="datetime-local" name="next_check_at" class="od-input">
           </div>
-
-          <div class="form-group">
-            <label for="assign_note">Ghi chú giao việc (tùy chọn)</label>
-            <textarea id="assign_note" name="note" rows="2" placeholder="Ví dụ: Gọi đối tác vận chuyển kiểm tra tiến độ trước 17h..."></textarea>
+          <div class="od-field">
+            <label for="assign_note">Ghi chú giao việc</label>
+            <textarea id="assign_note" name="note" rows="2" class="od-input" placeholder="Ghi chú bàn giao hoặc ưu tiên xử lý..."></textarea>
           </div>
-
-          <button class="btn" type="submit" style="width:100%;">Lưu phân công</button>
+          <button type="submit" class="od-btn od-btn-primary" style="width:100%; justify-content:center;">Lưu phân công</button>
         </form>
-      </section>
-    <?php else: ?>
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">Phân công xử lý</h2>
-          <span class="badge badge-neutral">Chỉ xem</span>
+      <?php else: ?>
+        <div class="od-lock-box">
+          <span class="material-symbols-outlined">admin_panel_settings</span>
+          <div>
+            <div>Phụ trách hiện tại: <strong><?= e($order['assignee_name'] ?: 'Chưa phân công') ?></strong></div>
+            <div style="font-size:12px; color:#6b7280; margin-top:2px;">Chỉ Quản trị điều phối mới có quyền phân công hoặc thay đổi người phụ trách.</div>
+          </div>
         </div>
-        <p class="text-muted" style="margin:0;">
-          Bạn đang đăng nhập với vai trò <strong>Nhân viên vận hành</strong>. Chỉ <strong>Trưởng nhóm</strong> mới có quyền phân công hoặc chuyển người phụ trách.
-        </p>
-      </section>
-    <?php endif; ?>
+      <?php endif; ?>
+    </section>
 
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Thêm ghi chú theo dõi</h2>
-      </div>
-      <form method="post" action="/order_detail.php?id=<?= $orderId ?>&return_to=<?= urlencode($returnTo) ?>">
+    <section class="od-panel">
+      <h2>Cập nhật trạng thái giao hàng</h2>
+      <?php if ($isFinalized): ?>
+        <div class="od-lock-box">
+          <span class="material-symbols-outlined">verified</span>
+          <div>
+            <strong>Đã chốt trạng thái: <?= e(delivery_status_label((string) $order['delivery_status'])) ?></strong>
+            <?php if (!empty($order['delivered_at'])): ?>
+              <div style="font-size:12px; color:#6b7280; margin-top:2px;">Thời điểm giao: <?= e($order['delivered_at']) ?></div>
+            <?php endif; ?>
+            <div style="font-size:12px; color:#6b7280; margin-top:2px;">Hệ thống tự động khóa trạng thái để bảo toàn đối chiếu báo cáo.</div>
+          </div>
+        </div>
+      <?php elseif ($user['role'] === 'staff' && !$isAssignedToMe): ?>
+        <div class="od-lock-box">
+          <span class="material-symbols-outlined">lock</span>
+          <div>
+            <strong>Không có quyền cập nhật đơn này</strong>
+            <div style="font-size:12px; color:#6b7280; margin-top:2px;">Đơn hàng đang thuộc quyền xử lý của: <strong><?= e($order['assignee_name'] ?: 'Chưa phân công') ?></strong>.</div>
+          </div>
+        </div>
+      <?php else: ?>
+        <form method="post">
+          <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
+          <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
+          <input type="hidden" name="action" value="update_status">
+
+          <div class="od-field">
+            <label for="delivery_status">Chuyển sang trạng thái</label>
+            <select id="delivery_status" name="delivery_status" class="od-select" onchange="toggleDeliveredInput()" required>
+              <option value="" disabled selected>-- Chọn trạng thái chốt --</option>
+              <option value="delivered">Đã giao hàng thành công</option>
+              <option value="canceled">Đã hủy vận đơn</option>
+            </select>
+          </div>
+          <div class="od-field" id="deliveredAtWrap" style="display:none;">
+            <label for="delivered_at">Thời điểm giao thực tế (so theo NGÀY với hạn <?= e($order['promised_date']) ?>)</label>
+            <input id="delivered_at" type="datetime-local" name="delivered_at" class="od-input" value="<?= e($deliveredInputVal) ?>">
+          </div>
+          <div class="od-field">
+            <label for="status_note">Ghi chú kết quả</label>
+            <textarea id="status_note" name="status_note" rows="2" class="od-input" placeholder="Ghi chú xác nhận ký nhận hoặc lý do hủy..."></textarea>
+          </div>
+          <button type="submit" class="od-btn od-btn-primary" style="width:100%; justify-content:center;">Xác nhận cập nhật</button>
+        </form>
+      <?php endif; ?>
+    </section>
+
+    <section class="od-panel">
+      <h2>Thêm ghi chú theo dõi nội bộ</h2>
+      <form method="post">
         <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
-        <input type="hidden" name="action" value="add_note">
         <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
+        <input type="hidden" name="action" value="add_note">
 
-        <div class="form-group">
+        <div class="od-field">
           <label for="note_content">Nội dung ghi chú</label>
-          <textarea id="note_content" name="note" rows="3" required placeholder="Ghi lại kết quả liên hệ kho/bưu tá hoặc phản hồi khách hàng..."></textarea>
+          <textarea id="note_content" name="note" rows="3" class="od-input" required placeholder="Ghi lại kết quả liên hệ bưu cục hoặc khách hàng..."></textarea>
         </div>
-
-        <div class="form-group">
-          <label for="note_next_check">Lịch kiểm tra tiếp theo (tùy chọn)</label>
-          <input id="note_next_check" name="next_check_at" type="datetime-local">
+        <div class="od-field">
+          <label for="note_next_check">Hẹn kiểm tra tiếp theo (tùy chọn)</label>
+          <input id="note_next_check" type="datetime-local" name="next_check_at" class="od-input">
         </div>
-
-        <button class="btn btn-secondary" type="submit" style="width:100%;">Thêm ghi chú</button>
+        <button type="submit" class="od-btn" style="width:100%; justify-content:center;">Lưu ghi chú</button>
       </form>
     </section>
   </div>
 </div>
 
 <script>
-  function toggleDeliveredField() {
-    var sel = document.getElementById('delivery_status');
-    var grp = document.getElementById('deliveredAtGroup');
-    if (sel && grp) {
-      grp.style.display = sel.value === 'delivered' ? 'block' : 'none';
-    }
+function toggleDeliveredInput() {
+  var sel = document.getElementById('delivery_status');
+  var wrap = document.getElementById('deliveredAtWrap');
+  if (sel && wrap) {
+    wrap.style.display = sel.value === 'delivered' ? 'block' : 'none';
   }
-  toggleDeliveredField();
+}
+toggleDeliveredInput();
 </script>
-<?php
-render_footer();
+<?php render_footer(); ?>
